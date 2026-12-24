@@ -46,4 +46,6 @@
 
 作者为 [WanderingLea](https://github.com/WanderingLea)。基于 [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra) 构建，适用于 [QHXWL/zf-mods](https://github.com/QHXWL/zf-mods) 环境。本项目独立开发，未获尼康或上游项目官方背书。
 
+开发过程中使用了 [OpenAI Codex](https://github.com/codex) 的协助。
+
 源码和模块按 [CC BY-NC-SA 4.0](LICENSE) 公开，含非商业使用限制。详见[来源与上游许可说明](NOTICE.md)。

@@ -46,4 +46,6 @@ For a bug report, include the camera and runtime versions, lens, image area, LCD
 
 By [WanderingLea](https://github.com/WanderingLea). Built with [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra) for the [QHXWL/zf-mods](https://github.com/QHXWL/zf-mods) environment. Independent of Nikon and the upstream projects.
 
+Developed with assistance from [OpenAI Codex](https://github.com/codex).
+
 [CC BY-NC-SA 4.0](LICENSE) applies to the published module and source. The license restricts commercial use. See [attribution and upstream permissions](NOTICE.md).
