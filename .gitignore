@@ -1,0 +1,17 @@
+/build/
+/src/zf_splitprism_stub.h
+/tools/build_topscreen.py
+/CONTEXT_ZF.md
+/TODO_NEXT.md
+/TEST_V7_3.md
+*.wlm
+*.bin
+*.bak
+*.sel
+*.zip
+*.log
+*.pyc
+__pycache__/
+.env*
+/deps/zf-mods/
+/deps/zf-qemu/

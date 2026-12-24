@@ -1,0 +1,783 @@
+/* zf-splitprism.wlm v7.4 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
+ * Target: Nikon Zf (C 3.01, Fenestra ABI 1).
+ */
+#include "fenestra_sdk.h"
+#include "fenestra_translation.h"
+#include "fenestra_machine.h"
+#include "fenestra_resources.h"
+#include "loupe_prefs.h"
+#include "zf_splitprism_shared.h"
+#include "zf_splitprism_stub.h"
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("no-inline-functions-called-once")
+#endif
+
+#define PREFLIGHT_COUNT 9u
+static const uint64_t preflight_vas[PREFLIGHT_COUNT] = {
+    UINT64_C(0x403a129c), /* native_global_surface */
+    UINT64_C(0x4039ae04), /* native_view_id */
+    UINT64_C(0x40252e8c), /* vgClear */
+    UINT64_C(0x40329164), /* gui_bind_target */
+    UINT64_C(0x4034bd24), /* native_graphics_backing_rectangle */
+    UINT64_C(0x4039f1f0), /* evf_dev_check (1=LCD, 4=EVF) */
+    UINT64_C(0x40fd93d0), /* property_get (0x1f25 -> FocusMode) */
+    UINT64_C(0x403fc5b0), /* focus_box_div_x */
+    UINT64_C(0x403fc5f4), /* focus_box_div_y */
+};
+static const uint32_t preflight_vals[PREFLIGHT_COUNT] = {
+    UINT32_C(0xd28d1f08),
+    UINT32_C(0xb9405400),
+    UINT32_C(0xd2842608),
+    UINT32_C(0xd29dfd08),
+    UINT32_C(0xf81e0ff4),
+    UINT32_C(0xd28d1508),
+    UINT32_C(0xf81f0ffe),
+    UINT32_C(0xf81f0ffe),
+    UINT32_C(0xf81f0ffe),
+};
+
+enum {
+    UI_PAGE_ID = 1u,
+    UI_MODE_ID = 2u,
+    UI_ZOOM_ID = 3u,
+    UI_SENS_ID = 4u,
+    UI_STATUS_ID = 5u, UI_DISPLAY_ID, UI_PEAK_ID, UI_POSITION_ID, UI_CAL_ID, UI_CLEAR_ID, UI_GUARD_ID, UI_LV_ID, UI_ZOOM_PROBE_ID
+};
+
+#define CHUNK_BYTES      FX_SERVICE_BYTES
+#define CAVE_PAGE_COUNT  ((ZF_SPLITPRISM_STUB_BYTES + 0xfffu) >> 12)
+#define EVENTS_PERIOD_MS 80u
+#define IDLE_PERIOD_MS   100u
+
+enum {
+    ST_OPEN_TRANS = 0u,
+    ST_OPEN_MACH,
+    ST_OPEN_MEM,
+    ST_PROBE_CAVE_R,
+    ST_PROBE_CAVE_W,
+    ST_PROBE_RECT_R,
+    ST_PROBE_RECT_W,
+    ST_READ_RECT_ORIG,
+    ST_PREFLIGHT_PROBE,
+    ST_PREFLIGHT_READ,
+    ST_ALLOC_SHM,
+    ST_DECL_CAVE_TBL,
+    ST_OPEN_CAVE_TBL,
+    ST_UPLOAD_STUB,
+    ST_PATCH_SHM_SLOT,
+    ST_CLEAN_STUB,
+    ST_SYNC_STUB,
+    ST_DECL_STUB_FN,
+    ST_OPEN_STUB_FN,
+    ST_INSTALL_RECT_HOOK,
+    ST_CLEAN_RECT_HOOK,
+    ST_SYNC_RECT_HOOK,
+    ST_PREF_IO,
+    ST_UI_QUERY,
+    ST_UI_PAGE,
+    ST_UI_MODE,
+    ST_UI_ZOOM,
+    ST_UI_SENS,
+    ST_UI_DISPLAY, ST_UI_PEAK, ST_UI_POSITION, ST_UI_CAL, ST_UI_CLEAR, ST_UI_GUARD,
+    ST_UI_LV, ST_UI_ZOOM_PROBE, ST_UI_STATUS,
+    ST_IDLE,
+    ST_EVENTS,
+    ST_WRITE_CFG,
+    ST_CALL_TICK,
+    ST_READ_STATUS,
+    ST_SYNC_LV, ST_SYNC_ZOOM_PROBE, ST_SYNC_STATUS,
+    ST_STOP_UNHOOK,
+    ST_STOP_UNHOOK_CLEAN,
+    ST_STOP_UNHOOK_SYNC,
+    ST_STOP_HIDE,
+    ST_STOP_FREE,
+    ST_DISABLED
+};
+
+static FxSdkClient client;
+static uint32_t stage, stopping, stop_start, preflight_err, ui_caps, ui_done;
+static uint32_t sub_idx, upload_off, probe_page;
+
+static uint64_t trans_handle, mach_handle, mem_handle;
+static uint64_t pa_cave, pa_rect;
+static uint64_t cave_tbl_handle, stub_fn_handle;
+static uint64_t shm_handle, shm_va;
+static uint32_t rect_hook_armed;
+
+static uint32_t mode = ZF_SP_MODE_MF_LOUPE;
+static uint32_t loupe_zoom = ZF_SP_ZOOM_2_0X;
+static uint32_t sensitivity = ZF_SP_SENS_NORMAL;
+static uint32_t cfg_dirty = 1u;
+static uint32_t cfg_reset = 0u;
+static uint32_t status_dirty = 0u;
+static uint64_t next_tick_ms = 0u;
+static uint64_t next_events_ms = 0u;
+
+static ZfSplitCtrl ctrl_snap;
+static uint32_t cfg_failed, tick_failed, read_failed;
+static uint32_t cfg_buf[9];
+static uint32_t display, peak=1u, position, cal_action, guard;
+static SpPrefs prefs;
+static uint64_t save_at;
+static uint32_t load_attempts, cfg_attempts;
+static uint64_t cfg_retry_at;
+
+static void current_record(uint8_t *r) {
+    pref_encode(r,mode,loupe_zoom,sensitivity,display,peak,position,guard);
+}
+static FxResult submit_pref(const FxServiceModule *api) {
+    if (prefs.op==P_BIND) return fx_sdk_open(&client,api,"card.files",1u);
+    struct { FxFileRequest r; uint8_t bytes[16]; } packet={0};
+    uint32_t op=FX_FILE_CLOSE, size=(uint32_t)sizeof(packet.r);
+    packet.r.handle=prefs.handle;
+    switch(prefs.op) {
+    case P_FIND: case P_LOAD: case P_CREATE: case P_VERIFY:
+        op=FX_FILE_OPEN;
+        packet.r.mode=prefs.op==P_CREATE ? FX_FILE_CREATE_EXCLUSIVE : FX_FILE_READ_ONLY;
+        pref_name(packet.r.name,prefs.slot);
+        break;
+    case P_READ: case P_CHECK: op=FX_FILE_READ; packet.r.bytes=16u; break;
+    case P_WRITE:
+        op=FX_FILE_WRITE; packet.r.bytes=16u; size+=16u;
+        for(uint32_t i=0;i<16u;++i)packet.bytes[i]=prefs.record[i];
+        break;
+    default: break;
+    }
+    return fx_sdk_platform(&client,api,FX_BIND_CALL,prefs.files,op,0u,&packet,size);
+}
+
+static uint32_t calc_rect_branch_insn(void) {
+    uint64_t target = ZF_SP_CAVE_VA + (uint64_t)ZF_SP_HOOK_OFF;
+    int64_t delta = (int64_t)(target - ZF_SP_RECT_DRAW_VA) >> 2;
+    return UINT32_C(0x14000000) | ((uint32_t)delta & UINT32_C(0x03ffffff));
+}
+
+static void copy_str(char *d, uint32_t cap, const char *s) {
+    uint32_t i = 0u;
+    while (s && s[i] && i + 1u < cap) { d[i] = s[i]; ++i; }
+    if (cap) d[i] = '\0';
+}
+
+static uint32_t append_str(char *d, uint32_t pos, uint32_t cap, const char *s) {
+    while (s && *s && pos + 1u < cap) d[pos++] = *s++;
+    if (cap) d[pos] = '\0';
+    return pos;
+}
+
+static uint32_t append_i32(char *d, uint32_t pos, uint32_t cap, int32_t v) {
+    uint32_t uv;
+    if (v < 0) {
+        if (pos + 1u < cap) d[pos++] = '-';
+        uv = (uint32_t)(-(v + 1)) + 1u;
+    } else {
+        uv = (uint32_t)v;
+    }
+    char tmp[12];
+    uint32_t k = 0u;
+    do { tmp[k++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv && k < sizeof(tmp));
+    while (k && pos + 1u < cap) d[pos++] = tmp[--k];
+    if (cap) d[pos] = '\0';
+    return pos;
+}
+
+static int valid_dram_pa(uint64_t par, uint64_t va, uint64_t *out) {
+    if (par == UINT64_MAX || (par & 1u)) return 0;
+    uint64_t pa = (par & ZF_SP_PAR_PA_MASK) | (va & UINT64_C(0xfff));
+    if (pa < ZF_SP_DRAM_MIN || pa >= ZF_SP_DRAM_MAX - 0x1000u) return 0;
+    *out = pa;
+    return 1;
+}
+
+static __attribute__((noinline)) FxResult do_translate(const FxServiceModule *api, uint64_t addr, uint64_t tmode) {
+    const uint64_t a[8] = { addr, tmode, 0u, 0u, 0u, 0u, 0u, 0u };
+    return fx_sdk_platform(&client, api, FX_BIND_CALL, trans_handle, 0u, 0u, a, sizeof(a));
+}
+
+static __attribute__((noinline)) FxResult do_machine(const FxServiceModule *api, uint32_t op, uint64_t addr, uint64_t val, uint32_t bytes) {
+    FxMachineRequest r = { .address = addr, .value = val, .bytes = bytes, .reserved = 0u };
+    return fx_sdk_platform(&client, api, FX_BIND_CALL, mach_handle, op, 0u, &r, sizeof(r));
+}
+
+static __attribute__((noinline)) FxResult call_stub(const FxServiceModule *api, uint32_t op) {
+    const uint64_t a[8] = { op, shm_va, api->time_ms, 0u, 0u, 0u, 0u, 0u };
+    return fx_sdk_platform(&client, api, FX_BIND_CALL, stub_fn_handle, 0u, 0u, a, sizeof(a));
+}
+
+static __attribute__((noinline)) void format_status(char *out, uint32_t cap) {
+    uint32_t p = 0u;
+    out[0] = '\0';
+    if (preflight_err) { append_str(out, p, cap, "Preflight guard - disabled"); return; }
+    if (mode == ZF_SP_MODE_OFF) { append_str(out, p, cap, "Off - stock focus box"); return; }
+    if (ctrl_snap.page_unknown) { append_str(out,p,cap,"Page unreadable"); return; }
+    if (cfg_failed) { append_str(out,p,cap,"Config failed"); return; }
+    if (tick_failed) { append_str(out,p,cap,"Tick failed"); return; }
+    if (read_failed) { append_str(out,p,cap,"Read failed"); return; }
+    const char *reason;
+    switch (ctrl_snap.progress) {
+    case 1: reason = "No shooting view"; break;
+    case 2: reason = "View inactive"; break;
+    case 3: reason = "Layout / zoom"; break;
+    case 4: reason = "Page blocked"; break;
+    case 5: reason = "Not MF"; break;
+    case 6: reason = "Display disabled"; break;
+    case 7: reason = "Surface"; break;
+    case 8: reason = "Draw error"; break;
+    case 9: reason = "No LV sample"; break;
+    case 10: reason = "Draw sent"; break;
+    case 11: reason = "No focus box"; break;
+    default: reason = "Press OK to read"; break;
+    }
+    p = append_str(out,p,cap,reason);
+    if (ctrl_snap.progress == 7u || ctrl_snap.progress == 8u) {
+        p = append_str(out,p,cap," ");
+        p = append_i32(out,p,cap,(int32_t)ctrl_snap.draw_error);
+    }
+    if (ctrl_snap.diag_dev) p = append_str(out,p,cap,
+        ctrl_snap.diag_dev == 4u ? " EVF" : ctrl_snap.diag_dev == 2u ? " HDMI" : " LCD");
+    if (ctrl_snap.cal_status == 1u) append_str(out,p,cap," Cal OK");
+    else if (ctrl_snap.cal_status == 2u) append_str(out,p,cap," Cal rejected");
+
+}
+
+static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, uint32_t st) {
+    FxUiControl c = {
+        .abi = FX_PLATFORM_ABI,
+        .bytes = (uint32_t)sizeof(c),
+        .flags = FX_UI_VISIBLE | FX_UI_ENABLED
+    };
+    if (st == ST_UI_PAGE) {
+        c.id = UI_PAGE_ID;
+        c.kind = FX_UI_PAGE;
+        if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
+        copy_str(c.label, sizeof(c.label), "Split prism");
+        copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.4");
+    } else if (st == ST_UI_MODE) {
+        c.id = UI_MODE_ID;
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_CHOICE;
+        c.option_count = ZF_SP_MODE_COUNT;
+        c.value = mode;
+        if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
+        copy_str(c.label, sizeof(c.label), "Screen mode");
+        copy_str(c.text, sizeof(c.text), "Replaces white box in MF on LCD and EVF");
+        copy_str(c.options[0], sizeof(c.options[0]), "Off");
+        copy_str(c.options[1], sizeof(c.options[1]), "MF Loupe Zoom");
+        copy_str(c.options[2], sizeof(c.options[2]), "MF Split Prism");
+        copy_str(c.options[3], sizeof(c.options[3]), "MF Loupe + Debug");
+        copy_str(c.options[4], sizeof(c.options[4]), "MF Split + Debug");
+    } else if (st == ST_UI_ZOOM) {
+        c.id = UI_ZOOM_ID;
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_CHOICE;
+        c.option_count = ZF_SP_ZOOM_COUNT;
+        c.value = loupe_zoom;
+        if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
+        copy_str(c.label, sizeof(c.label), "Loupe zoom");
+        copy_str(c.text, sizeof(c.text), "Center circle magnification");
+        copy_str(c.options[0], sizeof(c.options[0]), "1.5x");
+        copy_str(c.options[1], sizeof(c.options[1]), "2.0x");
+        copy_str(c.options[2], sizeof(c.options[2]), "3.0x");
+        copy_str(c.options[3], sizeof(c.options[3]), "4.0x");
+    } else if (st == ST_UI_SENS) {
+        c.id = UI_SENS_ID;
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_CHOICE;
+        c.option_count = ZF_SP_SENS_COUNT;
+        c.value = sensitivity;
+        if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
+        copy_str(c.label, sizeof(c.label), "Split sens");
+        copy_str(c.text, sizeof(c.text), "Split-prism throw sensitivity");
+        copy_str(c.options[0], sizeof(c.options[0]), "Normal");
+        copy_str(c.options[1], sizeof(c.options[1]), "High");
+        copy_str(c.options[2], sizeof(c.options[2]), "Low");
+    } else if (st == ST_UI_DISPLAY || st == ST_UI_PEAK || st == ST_UI_POSITION) {
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_CHOICE;
+        c.option_count = 3u;
+        if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
+        if (st == ST_UI_DISPLAY) {
+            c.id = UI_DISPLAY_ID;
+            c.value = display;
+            copy_str(c.label, sizeof(c.label), "Display");
+            copy_str(c.options[0], sizeof(c.options[0]), "Both");
+            copy_str(c.options[1], sizeof(c.options[1]), "EVF Only");
+            copy_str(c.options[2], sizeof(c.options[2]), "LCD Only");
+        } else if (st == ST_UI_PEAK) {
+            c.id = UI_PEAK_ID;
+            c.value = peak;
+            copy_str(c.label, sizeof(c.label), "Loupe peaking");
+            copy_str(c.options[0], sizeof(c.options[0]), "Off");
+            copy_str(c.options[1], sizeof(c.options[1]), "Normal");
+            copy_str(c.options[2], sizeof(c.options[2]), "High");
+        } else {
+            c.id = UI_POSITION_ID;
+            c.value = position;
+            c.option_count = 2u;
+            copy_str(c.label, sizeof(c.label), "Loupe position");
+            copy_str(c.options[0], sizeof(c.options[0]), "Follow");
+            copy_str(c.options[1], sizeof(c.options[1]), "Fixed center");
+        }
+    } else if (st == ST_UI_CAL || st == ST_UI_CLEAR || st == ST_UI_GUARD) {
+        c.parent = UI_PAGE_ID;
+        if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
+        if (st == ST_UI_GUARD) {
+            c.id = UI_GUARD_ID;
+            c.kind = FX_UI_CHOICE;
+            c.option_count = 2u;
+            c.value = guard;
+            copy_str(c.label, sizeof(c.label), "Box guard");
+            copy_str(c.options[0], sizeof(c.options[0]), "Auto");
+            copy_str(c.options[1], sizeof(c.options[1]), "Off");
+        } else {
+            c.kind = FX_UI_ACTION;
+            c.id = st == ST_UI_CAL ? UI_CAL_ID : UI_CLEAR_ID;
+            copy_str(c.label, sizeof(c.label), st == ST_UI_CAL ? "Set center Y" : "Reset center Y");
+        }
+    } else if (st == ST_UI_LV || st == ST_SYNC_LV || st == ST_UI_ZOOM_PROBE || st == ST_SYNC_ZOOM_PROBE) {
+        uint32_t z = (st == ST_UI_ZOOM_PROBE || st == ST_SYNC_ZOOM_PROBE);
+        c.id = z ? UI_ZOOM_PROBE_ID : UI_LV_ID;
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_ACTION;
+        copy_str(c.label, sizeof(c.label), z ? "Layout 9" : "Normal LV");
+        if (!ctrl_snap.probe_dev[z]) copy_str(c.text,sizeof(c.text),"No data");
+        else {
+            uint32_t n = append_str(c.text,0u,sizeof(c.text),ctrl_snap.probe_dev[z] == 4u ?
+                                    "EVF " : ctrl_snap.probe_dev[z] == 1u ? "LCD " : "HDMI ");
+            for (uint32_t i=0; i<2u; ++i) {
+                uint32_t wh = ctrl_snap.probe[z][i];
+                if (i) n = append_str(c.text,n,sizeof(c.text),ctrl_snap.same_source[z] ? "=" : "/");
+                if (!wh) { n = append_str(c.text,n,sizeof(c.text),"-"); continue; }
+                n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh & 0xffffu));
+                n = append_str(c.text,n,sizeof(c.text),"x");
+                n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh >> 16));
+            }
+        }
+    } else {
+        c.id = UI_STATUS_ID;
+        c.parent = UI_PAGE_ID;
+        c.kind = FX_UI_ACTION;
+        static const char labels[][22] = {
+            "Status 7.4 Defaults", "Status 7.4 Loaded", "Status 7.4 Saving",
+            "Status 7.4 Saved", "Status 7.4 Card error", "Status 7.4 Recovered"
+        };
+        copy_str(c.label, sizeof(c.label), labels[prefs.state<=PS_RECOVERED ? prefs.state : PS_ERROR]);
+        format_status(c.text, sizeof(c.text));
+    }
+    return fx_sdk_ui(&client, api, &c);
+}
+
+static __attribute__((noinline)) void fail_preflight(void) {
+    preflight_err = 1u;
+    stage = ui_done ? ST_SYNC_STATUS : ST_UI_QUERY;
+}
+
+static __attribute__((noinline)) void begin_stop(void) {
+    stopping = 1u;
+    if (prefs.handle) { prefs.op=P_ABORT; stage=ST_PREF_IO; return; }
+    if (rect_hook_armed && pa_rect) stage = ST_STOP_UNHOOK;
+    else if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
+    else if (mem_handle && shm_handle) stage = ST_STOP_FREE;
+    else stage = ST_DISABLED;
+}
+
+int fenestra_module_entry(const FxModuleServices *base) {
+    if (!base || base->bytes != sizeof(FxServiceModule)) return 1;
+    const FxServiceModule *api = (const FxServiceModule *)base;
+    if (api->service_abi != FX_SERVICE_ABI) return 2;
+    const uint32_t req = FX_SDK_MENU | FX_SDK_BINDING | FX_SDK_NATIVE | FX_SDK_MEMORY;
+    if ((api->capabilities & req) != req) return 0;
+
+    const uint64_t now = api->time_ms;
+    if (api->event == FX_EVENT_STOP && !stopping) { stopping = 1u; stop_start = 1u; }
+    if (stop_start && !client.pending) { stop_start = 0u; begin_stop(); }
+
+    if (client.pending) {
+        FxServiceReply reply;
+        FxResult taken = fx_sdk_take(&client, api, &reply);
+        if (taken == FX_BUSY) return 0;
+        if (taken != FX_OK) { stage = ST_DISABLED; return 0; }
+        /* fx_sdk_take consumed this reply. Fall through to the submission
+           switch on the next invocation to retry the same operation. */
+        if (reply.result == FX_BUSY) return 0;
+        const int ok = (reply.result == FX_OK);
+
+        switch (stage) {
+        case ST_OPEN_TRANS:
+            if (ok && reply.value[0]) { trans_handle = reply.value[0]; stage = ST_OPEN_MACH; }
+            else fail_preflight();
+            break;
+        case ST_OPEN_MACH:
+            if (ok && reply.value[0]) { mach_handle = reply.value[0]; stage = ST_OPEN_MEM; }
+            else fail_preflight();
+            break;
+        case ST_OPEN_MEM:
+            if (ok && reply.value[0]) { mem_handle = reply.value[0]; probe_page = 0u; stage = ST_PROBE_CAVE_R; }
+            else fail_preflight();
+            break;
+        case ST_PROBE_CAVE_R: {
+            uint64_t va = ZF_SP_CAVE_VA + ((uint64_t)probe_page << 12);
+            uint64_t pa = 0u;
+            if (ok && valid_dram_pa(reply.value[0], va, &pa)) {
+                if (probe_page == 0u) pa_cave = pa;
+                else if (pa != pa_cave + ((uint64_t)probe_page << 12)) { fail_preflight(); break; }
+                stage = ST_PROBE_CAVE_W;
+            } else fail_preflight();
+            break;
+        }
+        case ST_PROBE_CAVE_W: {
+            uint64_t exp_pa = pa_cave + ((uint64_t)probe_page << 12);
+            uint64_t pa = 0u;
+            if (ok && valid_dram_pa(reply.value[0], exp_pa, &pa) && pa == exp_pa) {
+                if (++probe_page < CAVE_PAGE_COUNT) stage = ST_PROBE_CAVE_R;
+                else stage = ST_PROBE_RECT_R;
+            } else fail_preflight();
+            break;
+        }
+        case ST_PROBE_RECT_R:
+            if (ok && valid_dram_pa(reply.value[0], ZF_SP_RECT_DRAW_VA, &pa_rect)) stage = ST_PROBE_RECT_W;
+            else { pa_rect = 0u; fail_preflight(); }
+            break;
+        case ST_PROBE_RECT_W: {
+            uint64_t pa = 0u;
+            if (ok && valid_dram_pa(reply.value[0], pa_rect, &pa) && pa == pa_rect) stage = ST_READ_RECT_ORIG;
+            else { pa_rect = 0u; fail_preflight(); }
+            break;
+        }
+        case ST_READ_RECT_ORIG: {
+            uint32_t w = (uint32_t)reply.value[0];
+            if (ok && (w == ZF_SP_RECT_ORIG_INSN || w == calc_rect_branch_insn())) {
+                sub_idx = 0u;
+                stage = ST_PREFLIGHT_PROBE;
+            } else fail_preflight();
+            break;
+        }
+        case ST_PREFLIGHT_PROBE: {
+            uint64_t pa = 0u;
+            if (ok && valid_dram_pa(reply.value[0], preflight_vas[sub_idx], &pa)) stage = ST_PREFLIGHT_READ;
+            else fail_preflight();
+            break;
+        }
+        case ST_PREFLIGHT_READ:
+            if (!ok || (uint32_t)reply.value[0] != preflight_vals[sub_idx]) fail_preflight();
+            else if (++sub_idx < PREFLIGHT_COUNT) stage = ST_PREFLIGHT_PROBE;
+            else stage = ST_ALLOC_SHM;
+            break;
+        case ST_ALLOC_SHM:
+            if (ok && reply.value[0] && reply.value[1]) {
+                shm_handle = reply.value[0];
+                shm_va = reply.value[1];
+                stage = ST_DECL_CAVE_TBL;
+            } else fail_preflight();
+            break;
+        case ST_DECL_CAVE_TBL:
+            if (ok || reply.result == FX_STATE) stage = ST_OPEN_CAVE_TBL;
+            else fail_preflight();
+            break;
+        case ST_OPEN_CAVE_TBL:
+            if (ok && reply.value[0]) {
+                cave_tbl_handle = reply.value[0];
+                upload_off = 0u;
+                stage = ST_UPLOAD_STUB;
+            } else fail_preflight();
+            break;
+        case ST_UPLOAD_STUB:
+            if (!ok) { fail_preflight(); break; }
+            upload_off += CHUNK_BYTES;
+            if (upload_off >= ZF_SPLITPRISM_STUB_BYTES) stage = ST_PATCH_SHM_SLOT;
+            break;
+        case ST_PATCH_SHM_SLOT:
+            if (ok) stage = ST_CLEAN_STUB; else fail_preflight();
+            break;
+        case ST_CLEAN_STUB:
+            if (ok) stage = ST_SYNC_STUB; else fail_preflight();
+            break;
+        case ST_SYNC_STUB:
+            if (ok) stage = ST_DECL_STUB_FN; else fail_preflight();
+            break;
+        case ST_DECL_STUB_FN:
+            if (ok || reply.result == FX_STATE) stage = ST_OPEN_STUB_FN;
+            else fail_preflight();
+            break;
+        case ST_OPEN_STUB_FN:
+            if (ok && reply.value[0]) {
+                stub_fn_handle = reply.value[0];
+                stage = ST_INSTALL_RECT_HOOK;
+            } else fail_preflight();
+            break;
+        case ST_INSTALL_RECT_HOOK:
+            if (ok) { rect_hook_armed = 1u; stage = ST_CLEAN_RECT_HOOK; }
+            else fail_preflight();
+            break;
+        case ST_CLEAN_RECT_HOOK:
+            if (ok) stage = ST_SYNC_RECT_HOOK; else fail_preflight();
+            break;
+        case ST_SYNC_RECT_HOOK:
+            if (!ok) fail_preflight();
+            else if (api->capabilities & FX_SDK_FILES) { prefs.op=P_BIND; stage=ST_PREF_IO; }
+            else { prefs.state=PS_ERROR; stage=ST_UI_QUERY; }
+            break;
+        case ST_PREF_IO:
+            pref_reply(&prefs,ok,reply.result==FX_EMPTY || (uint32_t)reply.value[3]==0x80000010u,
+                       reply.value[0],reply.data,reply.bytes);
+            if (prefs.op!=P_DONE) break;
+            if (stopping) { begin_stop(); break; }
+            if (!ui_done) {
+                if (prefs.state==PS_ERROR && !prefs.valid && load_attempts++<2u && !prefs.handle && !prefs.next) {
+                    prefs=(SpPrefs){0}; prefs.op=P_BIND; break;
+                }
+                if (prefs.valid) {
+                    mode=prefs.last[5]; loupe_zoom=prefs.last[6]; sensitivity=prefs.last[7];
+                    display=prefs.last[8]; peak=prefs.last[9]; position=prefs.last[10]; guard=prefs.last[11];
+                }
+                stage=ST_UI_QUERY;
+            } else stage=ST_SYNC_STATUS;
+            break;
+
+        case ST_UI_QUERY:
+            if (ok && reply.bytes == sizeof(FxUiInfo)) {
+                FxUiInfo info;
+                for (uint32_t i = 0u; i < sizeof(info); ++i) ((uint8_t *)&info)[i] = reply.data[i];
+                if (info.abi == 1u && info.bytes == sizeof(info)) ui_caps = info.capabilities;
+            }
+            stage = ST_UI_PAGE;
+            break;
+        case ST_UI_PAGE:   stage = ST_UI_MODE; break;
+        case ST_UI_MODE:   stage = ST_UI_ZOOM; break;
+        case ST_UI_ZOOM:   stage = ST_UI_SENS; break;
+        case ST_UI_SENS: stage = ST_UI_DISPLAY; break;
+        case ST_UI_DISPLAY: stage = ST_UI_PEAK; break;
+        case ST_UI_PEAK: stage = ST_UI_POSITION; break;
+        case ST_UI_POSITION: stage = ST_UI_CAL; break;
+        case ST_UI_CAL: stage = ST_UI_CLEAR; break;
+        case ST_UI_CLEAR: stage = ST_UI_GUARD; break;
+        case ST_UI_GUARD: stage = ST_UI_LV; break;
+        case ST_UI_LV: stage = ST_UI_ZOOM_PROBE; break;
+        case ST_UI_ZOOM_PROBE: stage = ST_UI_STATUS; break;
+        case ST_UI_STATUS: ui_done = 1u; stage = ST_IDLE; next_tick_ms = now; next_events_ms = now + 100u; break;
+
+        case ST_EVENTS:
+            stage = ST_IDLE;
+            next_events_ms = now + EVENTS_PERIOD_MS;
+            if (ok && reply.bytes == sizeof(FxUiEvent)) {
+                uint8_t before[16]; current_record(before);
+                FxUiEvent ev;
+                for (uint32_t i = 0u; i < sizeof(ev); ++i) ((uint8_t *)&ev)[i] = reply.data[i];
+                if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < ZF_SP_MODE_COUNT && !preflight_err) {
+                    mode = ev.value;
+                    cfg_dirty = 1u;
+                    status_dirty = 1u;
+                    next_tick_ms = 0u;
+                } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_ZOOM_ID && ev.value < ZF_SP_ZOOM_COUNT && !preflight_err) {
+                    loupe_zoom = ev.value;
+                    cfg_dirty = 1u;
+                    next_tick_ms = 0u;
+                } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_SENS_ID && ev.value < ZF_SP_SENS_COUNT && !preflight_err) {
+                    sensitivity = ev.value;
+                    cfg_dirty = 1u;
+                    cfg_reset = 1u;
+                    next_tick_ms = 0u;
+                } else if (!preflight_err && ev.event == FX_INPUT_CHANGE &&
+                           ev.control >= UI_DISPLAY_ID && ev.control <= UI_POSITION_ID &&
+                           ev.value < (ev.control == UI_POSITION_ID ? 2u : 3u)) {
+                    if (ev.control == UI_DISPLAY_ID) display = ev.value;
+                    else if (ev.control == UI_PEAK_ID) peak = ev.value;
+                    else position = ev.value;
+                    cfg_dirty = 1u;
+                } else if (!preflight_err && ev.event == FX_INPUT_ACTIVATE &&
+                           (ev.control == UI_CAL_ID || ev.control == UI_CLEAR_ID)) {
+                    cal_action = ev.control == UI_CAL_ID ? 1u : 2u;
+                    status_dirty = cfg_dirty = 1u;
+                } else if (!preflight_err && ev.event == FX_INPUT_CHANGE && ev.control == UI_GUARD_ID && ev.value < 2u) {
+                    guard = ev.value;
+                    cfg_dirty = 1u;
+                } else if (ev.event == FX_INPUT_ACTIVATE && (ev.control == UI_STATUS_ID || ev.control == UI_LV_ID || ev.control == UI_ZOOM_PROBE_ID)) {
+                    status_dirty = 1u;
+                }
+                uint8_t after[16]; current_record(after);
+                if (!pref_same(before,after)) {
+                    cfg_attempts=0u; cfg_retry_at=0u;
+                    if (prefs.valid && pref_same(after,prefs.last)) {
+                        save_at=0u; prefs.state=PS_LOADED;
+                    } else {
+                        save_at=now+750u;
+                        prefs.state=PS_PENDING;
+                    }
+                }
+            }
+            break;
+
+        case ST_WRITE_CFG:
+            cfg_failed = !ok;
+            if (!ok) status_dirty = 1u;
+            cfg_dirty = !ok;
+            if (ok) { cfg_reset=cal_action=cfg_attempts=0u; cfg_retry_at=0u; }
+            else { cfg_retry_at=now+(cfg_attempts++<3u ? 60u : 1000u); }
+            stage = ok ? ST_CALL_TICK : ST_IDLE;
+            break;
+        case ST_CALL_TICK:
+            tick_failed = !ok;
+            next_tick_ms = (mode == ZF_SP_MODE_OFF) ? (now + IDLE_PERIOD_MS) : now;
+            stage = status_dirty ? ST_READ_STATUS : ST_IDLE;
+            break;
+        case ST_READ_STATUS:
+            read_failed = !ok;
+            stage = mode == ZF_SP_MODE_MF_LOUPE_DBG ? ST_SYNC_LV : ST_SYNC_STATUS;
+            break;
+        case ST_SYNC_LV: stage = ST_SYNC_ZOOM_PROBE; break;
+        case ST_SYNC_ZOOM_PROBE: stage = ST_SYNC_STATUS;
+            break;
+        case ST_SYNC_STATUS:
+            status_dirty = 0u;
+            stage = ST_IDLE;
+            break;
+
+        case ST_STOP_UNHOOK:
+            rect_hook_armed = 0u;
+            stage = ST_STOP_UNHOOK_CLEAN;
+            break;
+        case ST_STOP_UNHOOK_CLEAN:
+            stage = ST_STOP_UNHOOK_SYNC;
+            break;
+        case ST_STOP_UNHOOK_SYNC:
+            if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
+            else if (mem_handle && shm_handle) stage = ST_STOP_FREE;
+            else stage = ST_DISABLED;
+            break;
+        case ST_STOP_HIDE:
+            stage = (mem_handle && shm_handle) ? ST_STOP_FREE : ST_DISABLED;
+            break;
+        case ST_STOP_FREE:
+            shm_handle = 0u; shm_va = 0u;
+            stage = ST_DISABLED;
+            break;
+        default:
+            stage = ST_IDLE;
+            break;
+        }
+        if (stop_start && !client.pending) { stop_start = 0u; begin_stop(); }
+    }
+
+    if (stage == ST_DISABLED || client.pending) return 0;
+
+    if (stage == ST_IDLE) {
+        if (!preflight_err && stub_fn_handle && cfg_dirty && now>=cfg_retry_at) {
+            cfg_buf[0] = mode; cfg_buf[1] = loupe_zoom; cfg_buf[2] = sensitivity; cfg_buf[3] = cfg_reset | 2u;
+            cfg_buf[4] = display; cfg_buf[5] = peak; cfg_buf[6] = position;
+            cfg_buf[7] = cal_action; cfg_buf[8] = guard;
+            stage = ST_WRITE_CFG;
+        } else if (save_at && now>=save_at && !stopping) {
+            save_at=0u;
+            if (!prefs.files || prefs.next>=65536u) { prefs.state=PS_ERROR; stage=ST_SYNC_STATUS; }
+            else {
+                current_record(prefs.record);
+                prefs.slot=prefs.next; prefs.op=P_CREATE; stage=ST_PREF_IO;
+            }
+        } else if (now >= next_events_ms) {
+            stage = ST_EVENTS;
+        } else if (!preflight_err && stub_fn_handle && now >= next_tick_ms) {
+            stage = ST_CALL_TICK;
+        } else if (status_dirty) {
+            stage = stub_fn_handle ? ST_READ_STATUS : ST_SYNC_STATUS;
+        } else {
+            return 0;
+        }
+    }
+
+    switch (stage) {
+    case ST_PREF_IO:         (void)submit_pref(api); break;
+    case ST_OPEN_TRANS:      (void)fx_sdk_open(&client, api, "core.translation", 1u); break;
+    case ST_OPEN_MACH:       (void)fx_sdk_open(&client, api, "core.machine", 1u); break;
+    case ST_OPEN_MEM:        (void)fx_sdk_open(&client, api, "core.memory", 1u); break;
+    case ST_PROBE_CAVE_R:
+        (void)do_translate(api, ZF_SP_CAVE_VA + ((uint64_t)probe_page << 12), FX_TRANSLATE_EL1_READ);
+        break;
+    case ST_PROBE_CAVE_W:
+        (void)do_translate(api, pa_cave + ((uint64_t)probe_page << 12), FX_TRANSLATE_EL1_WRITE);
+        break;
+    case ST_PROBE_RECT_R:    (void)do_translate(api, ZF_SP_RECT_DRAW_VA, FX_TRANSLATE_EL1_READ); break;
+    case ST_PROBE_RECT_W:    (void)do_translate(api, pa_rect, FX_TRANSLATE_EL1_WRITE); break;
+    case ST_READ_RECT_ORIG:  (void)do_machine(api, FX_MACHINE_READ, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
+    case ST_PREFLIGHT_PROBE: (void)do_translate(api, preflight_vas[sub_idx], FX_TRANSLATE_EL1_READ); break;
+    case ST_PREFLIGHT_READ:  (void)do_machine(api, FX_MACHINE_READ, preflight_vas[sub_idx], 0u, 4u); break;
+    case ST_ALLOC_SHM:       (void)fx_sdk_memory_allocate(&client, api, mem_handle, ZF_SP_SHM_TOTAL_BYTES, 1u); break;
+    case ST_DECL_CAVE_TBL: {
+        FxBindingInfo b = {
+            .kind = FX_BIND_TABLE, .abi = FX_CALL_BYTES, .version = 1u,
+            .flags = FX_BIND_READ | FX_BIND_WRITE, .capabilities = FX_SDK_NATIVE,
+            .bytes = ZF_SPLITPRISM_STUB_BYTES, .address = pa_cave
+        };
+        copy_str(b.name, sizeof(b.name), "zf.c301.splitprism.cave");
+        (void)fx_sdk_declare(&client, api, &b);
+        break;
+    }
+    case ST_OPEN_CAVE_TBL:   (void)fx_sdk_open(&client, api, "zf.c301.splitprism.cave", 1u); break;
+    case ST_UPLOAD_STUB: {
+        uint32_t rem = ZF_SPLITPRISM_STUB_BYTES - upload_off;
+        uint32_t n = rem > CHUNK_BYTES ? CHUNK_BYTES : rem;
+        (void)fx_sdk_platform(&client, api, FX_BIND_STORE, cave_tbl_handle, upload_off, n,
+                              zf_splitprism_stub + upload_off, n);
+        break;
+    }
+    case ST_PATCH_SHM_SLOT: {
+        uint64_t slot_val = shm_va;
+        (void)fx_sdk_platform(&client, api, FX_BIND_STORE, cave_tbl_handle, ZF_SP_SHM_SLOT_OFF, 8u,
+                              &slot_val, 8u);
+        break;
+    }
+    case ST_CLEAN_STUB:      (void)do_machine(api, FX_MACHINE_CLEAN, pa_cave, 0u, ZF_SPLITPRISM_STUB_BYTES); break;
+    case ST_SYNC_STUB:       (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_CAVE_VA, 0u, ZF_SPLITPRISM_STUB_BYTES); break;
+    case ST_DECL_STUB_FN: {
+        FxBindingInfo b = {
+            .kind = FX_BIND_FUNCTION, .abi = FX_CALL_U64_8, .version = 1u,
+            .capabilities = FX_SDK_NATIVE, .address = ZF_SP_CAVE_VA
+        };
+        copy_str(b.name, sizeof(b.name), "zf.c301.splitprism.fn");
+        (void)fx_sdk_declare(&client, api, &b);
+        break;
+    }
+    case ST_OPEN_STUB_FN:    (void)fx_sdk_open(&client, api, "zf.c301.splitprism.fn", 1u); break;
+    case ST_INSTALL_RECT_HOOK:
+        (void)do_machine(api, FX_MACHINE_WRITE, pa_rect, (uint64_t)calc_rect_branch_insn(), 4u);
+        break;
+    case ST_CLEAN_RECT_HOOK: (void)do_machine(api, FX_MACHINE_CLEAN, pa_rect, 0u, 4u); break;
+    case ST_SYNC_RECT_HOOK:  (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
+    case ST_UI_QUERY:        (void)fx_sdk_ui_query(&client, api, 0u); break;
+    case ST_UI_PAGE:
+    case ST_UI_MODE:
+    case ST_UI_ZOOM:
+    case ST_UI_SENS:
+    case ST_UI_DISPLAY:
+    case ST_UI_PEAK:
+    case ST_UI_POSITION:
+    case ST_UI_CAL:
+    case ST_UI_CLEAR:
+    case ST_UI_GUARD:
+    case ST_UI_LV:
+    case ST_UI_ZOOM_PROBE:
+    case ST_SYNC_LV:
+    case ST_SYNC_ZOOM_PROBE:
+    case ST_UI_STATUS:
+    case ST_SYNC_STATUS:     (void)submit_ui(api, stage); break;
+    case ST_EVENTS:          (void)fx_sdk_events(&client, api); break;
+    case ST_WRITE_CFG:
+        (void)fx_sdk_memory_module(&client, api, mem_handle, shm_handle,
+                                   (uint32_t)__builtin_offsetof(ZfSplitCtrl, cfg_mode),
+                                   cfg_buf, (uint32_t)sizeof(cfg_buf), 0u);
+        break;
+    case ST_CALL_TICK:       (void)call_stub(api, ZF_SP_OP_TICK); break;
+    case ST_READ_STATUS:
+        (void)fx_sdk_memory_module(&client, api, mem_handle, shm_handle, ZF_SP_SHM_CTRL_OFF,
+                                   &ctrl_snap, (uint32_t)sizeof(ctrl_snap), 1u);
+        break;
+    case ST_STOP_UNHOOK:
+        (void)do_machine(api, FX_MACHINE_WRITE, pa_rect, (uint64_t)ZF_SP_RECT_ORIG_INSN, 4u);
+        break;
+    case ST_STOP_UNHOOK_CLEAN: (void)do_machine(api, FX_MACHINE_CLEAN, pa_rect, 0u, 4u); break;
+    case ST_STOP_UNHOOK_SYNC:  (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
+    case ST_STOP_HIDE:       (void)call_stub(api, ZF_SP_OP_HIDE); break;
+    case ST_STOP_FREE:       (void)fx_sdk_memory_release(&client, api, mem_handle, shm_handle, 0u); break;
+    default: break;
+    }
+    return 0;
+}
