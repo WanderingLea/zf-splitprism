@@ -11,6 +11,7 @@ A manual-focus loupe for the **Nikon Zf**. A circular window magnifies part of l
 1. **After powering on, press MENU once and return to shooting.** The loupe can stay hidden until you do this, even when the module is enabled. You do not need to change a setting.
 2. **Split-image and microprism simulations are effectively unusable.** They can jump even when the subject is in focus. Both split modes remain in the menu for development. Do not use them to judge focus.
 3. In **Follow** mode, tap the touchscreen to move the loupe. **Dragging and D-pad movement don’t work yet.**
+4. **Won't hide itself when manually activating the camera's built-in magnification.**
 
 The loupe enlarges the existing live-view feed. Higher magnification makes the image larger without resolving extra detail. Detail and refresh rate can fall short of native zoom. The module leaves the camera’s zoom button and custom-button assignments alone. Use native zoom for a critical focus check.
 
