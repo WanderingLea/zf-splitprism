@@ -1,7 +1,7 @@
 # Zf Split Prism · 尼康 Zf 手动对焦放大镜
 
 [English](README.md) · [下载 v7.4](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.4) · [构建与测试](BUILD.md)
-
+<img width="4096" height="3072" alt="IMG_20261224_184623" src="https://github.com/user-attachments/assets/f1376ed0-e2f9-4fb0-881c-930b74af6f19" />
 手动对焦时，圆内放大局部细节，圆外保留完整构图。可只在圆内开启峰值对焦，支持机背屏幕和电子取景器。
 
 **建议先用 MF Loupe Zoom。** 想让放大镜固定在画面中央，选择 **Fixed center、2.0×、Normal**。想让放大镜跟着对焦点移动，选择 **Follow**。
