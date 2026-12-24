@@ -1,7 +1,7 @@
 # Zf Split Prism
 
 [简体中文](README.zh-CN.md) · [Download v7.4](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.4) · [Build and test](BUILD.md)
-
+<img width="4096" height="3072" alt="IMG_20261224_184623" src="https://github.com/user-attachments/assets/f1376ed0-e2f9-4fb0-881c-930b74af6f19" />
 A manual-focus loupe for the **Nikon Zf**. A circular window magnifies part of live view while the rest of the frame stays visible. Optional focus peaking highlights edges only inside the loupe. Use the rear LCD, the EVF, or both.
 
 **Start with MF Loupe Zoom.** For a center window, choose **Fixed center**, **2.0×** and **Normal** peaking. Choose **Follow** instead to move the loupe with the focus point.
