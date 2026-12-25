@@ -3,6 +3,7 @@
  * texture) and renders Side-by-Side: [Out-of-Focus Split & Microprism Shatter] vs [In-Focus Lock].
  */
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include "../src/render_art.h"
@@ -91,6 +92,11 @@ static void write_panel(FILE *f, const uint32_t *ret_oof, const uint32_t *ret_in
 }
 
 int main(void) {
+    static uint8_t pattern[ZF_SP_LV_Y_BYTES];
+    assert(!sp_edge_energy(pattern,0,0));
+    for (unsigned j=0;j<sizeof pattern;++j) pattern[j]=(j&4u) ? 255 : 0;
+    assert(sp_edge_energy(pattern,159,127)>=8u);
+    assert(sp_edge_energy(pattern,80,64)>=8u);
     static uint8_t  lv_y[ZF_SP_LV_Y_BYTES];
     static uint8_t  lv_uv[ZF_SP_LV_UV_BYTES];
     static uint32_t ret_oof[ZF_SP_RETICLE_W * ZF_SP_RETICLE_H];

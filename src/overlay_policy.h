@@ -2,6 +2,41 @@
 #define SP_OVERLAY_POLICY_H
 #include <stdint.h>
 
+/* The HUD may temporarily return to its regular layout while the
+ * magnified view is still running. Wait for both indicators to clear. */
+typedef struct {
+    uint32_t phase, normal_since, pending;
+    uint32_t saw_nav;
+} SpZoomGate;
+
+/* Rangefinder loss is common when panning. It is never a UI signal. */
+static inline int sp_native_zoom(uint32_t app, uint32_t layout) {
+    return app==17u || layout==9u;
+}
+
+static inline int sp_zoom_hold(SpZoomGate *z, int zoom, int normal,
+                               uint32_t now, int nav, int nav_known) {
+    if (zoom || nav) {
+        if (nav) z->saw_nav=1u;
+        z->phase=1u;
+    } else if (z->phase) {
+        if (!normal || (z->saw_nav && !nav_known)) z->phase=1u;
+        else if (z->phase==1u) {
+            z->phase=2u;
+            z->normal_since=now;
+        } else if (now-z->normal_since>=160u) z->phase=z->saw_nav=0u;
+    }
+    return z->phase!=0u;
+}
+
+/* Bits 0/1 are visibility and target enable. Only acquire missing bits
+ * once. A subsequent loss is a camera UI decision, including in A0/L0. */
+enum { SP_VISIBLE=1, SP_ENABLED=2, SP_BOTH=3, SP_YIELD=4 };
+static inline unsigned sp_plane_action(int owned, unsigned flags) {
+    if (owned && flags!=SP_BOTH) return SP_YIELD;
+    return SP_BOTH & ~flags;
+}
+
 /* Don't re-enable on a single AF paint from half-press. During a short
  * dropout retain the last frame and suppression; do not draw on a dialog. */
 enum { SP_HIDE, SP_HOLD, SP_SHOW };
@@ -32,6 +67,48 @@ static inline int sp_box_gate(SpBoxGate *g, uint32_t count, uint32_t seq, uint32
     return SP_SHOW;
 }
 
+/* Continuous rendering is only for the owner of a previously successful
+ * frame on the same verified MF page. Never use it to open a closed view. */
+static inline int sp_keep_loupe(int live, int owner, int readable, uint32_t count) {
+    return live && owner && readable && count<=16u;
+}
+
+/* Hold through a brief RF dropout, never transfer a lock to another point. */
+static inline uint32_t sp_green(uint32_t *last, uint32_t *point, uint32_t now,
+                                uint32_t xy, uint32_t rf) {
+    if (rf==1u) {
+        *last=now;
+        *point=xy;
+    }
+    if (*point!=xy || now-*last>=90u) *point=0u;
+    return *point!=0u;
+}
+
+/* Some bodies leave the MF box static after boot. Require a full second
+ * on the same verified page and a cycling live source, never just a timer.
+ * Pulses during a half-press restart qualification. */
+typedef struct {
+    uint64_t view, source;
+    uint32_t since, last, changes, changed_at;
+} SpIdleView;
+static inline int sp_idle_ready(const SpIdleView *v, uint64_t view, uint32_t now) {
+    return view && v->view==view && v->changes>=3u && now-v->since>=1000u &&
+           now-v->last<=250u && now-v->changed_at<=300u;
+}
+static inline int sp_idle_live(SpIdleView *v, uint64_t view, uint64_t source, uint32_t now) {
+    if (!source || !view || view != v->view || now-v->last > 250u) {
+        v->view = source ? view : 0u;
+        v->since = now;
+        v->changes = 0u;
+    } else if (source != v->source) {
+        if (v->changes<3u) ++v->changes;
+        v->changed_at = now;
+    }
+    v->source = source;
+    v->last = now;
+    return sp_idle_ready(v,view,now);
+}
+
 /* Keep the last six submitted rectangles. A moving overlay may be
  * presented against different backing buffers on consecutive frames. */
 #define SP_TRAIL 6u
@@ -45,6 +122,30 @@ static inline int sp_needs_clear(const SpTrail *t, uint32_t i, uint64_t next) {
     if (!r || r == next) return 0;
     for (uint32_t j = 0; j < i; ++j) if (t->rect[j] == r) return 0;
     return 1;
+}
+
+/* Keep display histories independent. Repeated submissions at the same
+ * position must not immediately evict the last moving rectangle. */
+typedef struct {
+    SpTrail trail;
+    uint32_t target, hud, stamped, size;
+} SpHistory;
+static inline SpHistory *sp_history(SpHistory *slots, uint32_t *initialized,
+                                    uint32_t dev, uint32_t target, uint32_t size) {
+    SpHistory *h=slots+(dev==4u ? 2u : dev==2u);
+    if (!(*initialized & dev) || h->target!=target || h->size!=size) {
+        for (unsigned i=0;i<SP_TRAIL;i++) h->trail.rect[i]=0u;
+        h->hud=h->stamped=0u;
+        h->target=target;
+        h->size=size;
+        *initialized |= dev;
+    }
+    return h;
+}
+static inline void sp_record_rect(SpHistory *h, uint64_t r, uint32_t now) {
+    if (r==h->trail.rect[0] && now-h->stamped<40u) return;
+    sp_push_rect(&h->trail,r);
+    h->stamped=now;
 }
 
 /* Only accept the central cell as a centre reference when the independent

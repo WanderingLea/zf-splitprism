@@ -16,6 +16,7 @@
 #define ADDR_FB_ORIGIN_Y                 (ADDR_GUI_BASE + 0x2f60u)
 #define ADDR_GUI_MUTEX                   UINT64_C(0x0a03408b68)
 
+#define ADDR_APPLV_STATE                 UINT64_C(0x0a034593f0)
 #define ADDR_APPLV_LAYOUT_MODE           UINT64_C(0x0a02834af8)
 #define ADDR_PAGE_STACK_VEC              UINT64_C(0x0a03401c20)
 
@@ -39,6 +40,9 @@ enum {
     FN_VG_LOAD_MAT, FN_VG_GET_MAT, FN_MENU_PROG,
 };
 
+#ifdef SP_FLOW_TEST
+#include "../tests/mock_display.h"
+#else
 static const uint32_t g_fn_tab[] = {
     0x40329164u, 0x403fb660u, 0x403fb654u, 0x40329194u, 0x4033459cu,
     0x403a129cu, 0x403fac7cu, 0x4039f1f0u, 0x4034006cu, 0x4034b994u, 0x4034b964u,
@@ -152,6 +156,8 @@ static __attribute__((noinline)) int safe_copy_dram(uint64_t va, void *dst, uint
     return 1;
 }
 
+#endif
+
 static __attribute__((noinline)) uint32_t u32_to_f32(uint32_t v) {
     if (!v) return 0u;
     uint32_t e = 31u - (uint32_t)__builtin_clz(v);
@@ -210,6 +216,7 @@ static __attribute__((noinline)) uint32_t append_i32(char *d, uint32_t pos, uint
     return pos;
 }
 
+#ifndef SP_FLOW_TEST
 static __attribute__((noinline)) void copy_plane_cached(uint8_t *dst, uint64_t src_base, uint32_t stride,
                                                         uint32_t x0, uint32_t y0, uint32_t rows,
                                                         uint32_t step, uint32_t is_uv) {
@@ -294,7 +301,7 @@ static __attribute__((noinline)) int sample_liveview_crop(uint8_t *shm, uint32_t
     ZfSplitCtrl *ctrl = (ZfSplitCtrl *)(void *)shm;
     uint32_t cy_q12 = *screen_y;
     if (force_step1) {
-        if (ctrl->cfg_position == 0u && ctrl->latched_valid && (dev == 1u || dev == 4u)) {
+        if (ctrl->cfg_position == 0u && !ctrl->follow.rebased && ctrl->latched_valid && (dev == 1u || dev == 4u)) {
             uint32_t slot = dev == 4u;
             ctrl->sample_dev = dev;
             ctrl->sample_y = *screen_y;
@@ -308,9 +315,6 @@ static __attribute__((noinline)) int sample_liveview_crop(uint8_t *shm, uint32_t
         cy_q12 = sp_loupe_y(screen_y, pre_w, pre_h, vw, vh,
                             (uint32_t)ctrl->last_canvas_w, (uint32_t)ctrl->last_canvas_h);
     }
-    ctrl->source_h = vh;
-    if (ctrl->prev_buffer != r[5]) ++ctrl->source_changes;
-    ctrl->prev_buffer = r[5];
     uint32_t fcx = (cx_q12 * vw) >> 12, fcy = (cy_q12 * vh) >> 12;
     uint32_t x0 = clamp_crop(fcx, vw, win_w, 3u);
     uint32_t y0 = clamp_crop(fcy, vh, win_h, 3u);
@@ -335,10 +339,12 @@ static __attribute__((noinline)) int sample_liveview_crop(uint8_t *shm, uint32_t
     return 1;
 }
 
+#endif
+
 /* Read atomic focus-box snapshot from zf_sp_rect_hook (zero origin/rect tearing!) */
 static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, ZfSplitCtrl *c, uint32_t dev) {
     uint32_t hseq = c->hook_seq;
-    int have_snap = 0;
+    int have_snap = 0, polling = 0;
     int16_t orig_x = 0, orig_y = 0, can_w = 0, can_h = 0;
     uint16_t lx0 = 0u, ly0 = 0u, lx1 = 0u, ly1 = 0u;
     uint32_t box_dev = dev;
@@ -346,13 +352,13 @@ static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, Z
     if (hseq != c->last_hook_seq) {
         /* Read atomic snapshot written inside zf_sp_rect_hook */
         uint32_t seq1 = c->hook_seq;
-        __asm__ volatile("dmb ishld" ::: "memory");
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t hdev = c->hook_dev;
         uint64_t r64 = c->hook_rect_u64;
         uint32_t cwh = c->hook_can_wh;
         int16_t ox = (int16_t)c->hook_orig_x;
         int16_t oy = (int16_t)c->hook_orig_y;
-        __asm__ volatile("dmb ishld" ::: "memory");
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (!(seq1 & 1u) && seq1 == c->hook_seq) {
             c->last_hook_seq = seq1;
             lx0 = (uint16_t)(r64 & 0xffffu);
@@ -363,33 +369,33 @@ static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, Z
             can_h = (int16_t)(cwh >> 16);
             orig_x = ox; orig_y = oy;
             box_dev = hdev ? hdev : dev;
-            /* Reject non-matching device or bogus/degenerate boxes (prevents downward transient jumps!) */
-            if (box_dev == dev &&
-                can_w >= 160 && can_w <= 4096 && can_h >= 120 && can_h <= 4096 &&
-                lx0 < lx1 && ly0 < ly1 && (uint32_t)(lx1 - lx0) <= 320u && (uint32_t)(ly1 - ly0) <= 320u &&
-                orig_x >= -64 && orig_y >= -64 && orig_x < can_w && orig_y < can_h) {
-                have_snap = 1;
-            }
+            have_snap = 1;
+            c->follow.pending = 0u;
         }
-    } else if (!c->latched_valid) {
-        /* Cold-boot fallback before first hook firing */
-        uint64_t gbase = ADDR_GUI_BASE; __asm__("" : "+r"(gbase));
+    } else if (!c->latched_valid || c->cfg_position==0u) {
+        /* A drag or multi-selector step can update the backing rectangle
+           without issuing a fresh draw. Recheck the sequence after reading. */
+        polling = 1;
         uint16_t cnt = 0u, b0[6];
         if (safe_copy_dram(ADDR_FB_ORIGIN_X, &orig_x, 2u) &&
             safe_copy_dram(ADDR_FB_ORIGIN_Y, &orig_y, 2u) &&
             safe_copy_dram(ADDR_FB_CANVAS_W, &can_w, 2u) &&
             safe_copy_dram(ADDR_FB_CANVAS_H, &can_h, 2u) &&
-            can_w >= 160 && can_w <= 4096 && can_h >= 120 && can_h <= 4096 &&
-            safe_copy_dram(gbase + ((dev == 2u) ? 0x2de4u : 0x2e84u), &cnt, 2u) &&
-            (uint32_t)(cnt - 1u) < 16u &&
-            safe_copy_dram(gbase + ((dev == 2u) ? 0x2d48u : 0x2de6u), b0, 12u) &&
-            b0[2] < b0[4] && b0[3] < b0[5]) {
+            safe_copy_dram(dev==2u ? ADDR_FB_HDMI_COUNT : ADDR_FB_MAIN_COUNT, &cnt, 2u) &&
+            cnt == 1u &&
+            safe_copy_dram(dev==2u ? ADDR_FB_HDMI_BOXES : ADDR_FB_MAIN_BOXES, b0, 12u) &&
+            hseq == *(volatile uint32_t *)&c->hook_seq) {
             lx0 = b0[2]; ly0 = b0[3]; lx1 = b0[4]; ly1 = b0[5];
             have_snap = 1;
         }
     }
 
-    if (!have_snap) return;
+    if (!have_snap || box_dev!=dev || can_w<160 || can_w>4096 || can_h<120 || can_h>4096 ||
+        lx0>=lx1 || ly0>=ly1 || lx1-lx0>320 || ly1-ly0>320 ||
+        orig_x< -64 || orig_y< -64 || orig_x>=can_w || orig_y>=can_h) {
+        c->follow.pending=0u;
+        return;
+    }
 
     int32_t dx = (int32_t)CALL(FN_FB_DIV_X, uint32_t (*)(uint32_t, uint32_t))(box_dev, 2u);
     int32_t dy = (int32_t)CALL(FN_FB_DIV_Y, uint32_t (*)(uint32_t, uint32_t))(box_dev, 2u);
@@ -406,54 +412,24 @@ static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, Z
         full_cy -= orig_y;
     if (full_cx < 0 || full_cy < 0 || full_cx >= can_w || full_cy >= can_h) return;
 
-    c->last_full_cx = full_cx;
+    uint32_t xy = 1u + ((uint32_t)full_cx | ((uint32_t)full_cy << 12));
+    if (polling) {
+        if (can_w!=c->last_canvas_w || can_h!=c->last_canvas_h) {
+            /* Rebase raw pixels, not the selected normalized position. */
+            c->follow.pending=c->follow.poll=0u;
+            c->last_canvas_w=can_w;
+            c->last_canvas_h=can_h;
+        }
+        if (!sp_follow_poll(&c->follow,xy,c->latched_valid!=0u)) return;
+        full_cx = (int32_t)((c->follow.poll-1u) & 4095u);
+        full_cy = (int32_t)((c->follow.poll-1u) >> 12);
+    }
     c->last_full_cy = full_cy;
     c->last_canvas_w = (int32_t)can_w;
     c->last_canvas_h = (int32_t)can_h;
     c->latched_cx_q12 = ((uint32_t)full_cx << 12) / (uint32_t)can_w;
     c->latched_cy_q12 = ((uint32_t)full_cy << 12) / (uint32_t)can_h;
     c->latched_valid = 1u;
-}
-
-static __attribute__((noinline)) void reset_filter(ZfSplitCtrl *c) {
-    c->hist_count = 0u; c->hist_pos = 0u;
-    c->smooth_shift_q4 = 0; c->prev_med_shift_q4 = 0; c->dir_streak = 0;
-    c->have_smooth = 0u; c->rf_in_streak = 0u; c->rf_out_streak = 0u;
-    c->lock_quiet_streak = 0u; c->focus_locked = 0u; c->smooth_blur = 0u;
-}
-
-static __attribute__((noinline)) int32_t push_hist_and_analyze(ZfSplitCtrl *c, int32_t v, uint32_t *out_flips) {
-    c->def_hist[c->hist_pos] = v;
-    c->hist_pos = (c->hist_pos + 1u) & (ZF_SP_HIST_LEN - 1u);
-    if (c->hist_count < ZF_SP_HIST_LEN) ++c->hist_count;
-
-    uint32_t n5 = c->hist_count < 5u ? c->hist_count : 5u;
-    int32_t tmp[5];
-    for (uint32_t i = 0u; i < n5; ++i) {
-        uint32_t idx = (c->hist_pos + ZF_SP_HIST_LEN - 1u - i) & (ZF_SP_HIST_LEN - 1u);
-        tmp[i] = c->def_hist[idx];
-    }
-    for (uint32_t i = 1u; i < n5; ++i) {
-        int32_t key = tmp[i];
-        uint32_t j = i;
-        while (j > 0u && tmp[j - 1u] > key) { tmp[j] = tmp[j - 1u]; --j; }
-        tmp[j] = key;
-    }
-
-    uint32_t n6 = c->hist_count < 6u ? c->hist_count : 6u;
-    uint32_t flips = 0u;
-    int32_t prev_s = 0;
-    for (uint32_t i = n6; i-- > 0u; ) {
-        uint32_t idx = (c->hist_pos + ZF_SP_HIST_LEN - 1u - i) & (ZF_SP_HIST_LEN - 1u);
-        int32_t val = c->def_hist[idx];
-        int32_t s = (val > 250) ? 1 : (val < -250) ? -1 : 0;
-        if (s != 0) {
-            if (prev_s != 0 && s != prev_s) ++flips;
-            prev_s = s;
-        }
-    }
-    *out_flips = flips;
-    return tmp[n5 >> 1];
 }
 
 static __attribute__((noinline)) void clear_trail(const uint32_t *ft, const SpTrail *t, uint64_t next) {
@@ -492,12 +468,21 @@ static __attribute__((noinline)) uint32_t vg_draw_layer(const uint32_t *ft, cons
     return err ? err : err2;
 }
 
+static inline SpHistory *history_for(ZfSplitCtrl *c, uint32_t dev, uint32_t target, uint32_t dims) {
+    return sp_history((SpHistory *)(void *)((uint8_t *)c+ZF_SP_HISTORY_OFF),
+                      &c->history_mask,dev,target,dims);
+}
+
+static inline uint32_t plane_flags(const uint32_t *ft, void *surface, uint32_t dev, uint32_t target) {
+    return (CALL(FN_GUI_GET_VIS, uint32_t (*)(void *))(surface)&1u) |
+           (!!CALL(FN_TGT_ENABLED, uint32_t (*)(uint32_t,uint32_t,uint32_t))(dev,1u,target)<<1);
+}
+
 static __attribute__((noinline)) uint64_t do_hide(const uint32_t *ft, ZfSplitCtrl *c, uint32_t view_id) {
     c->suppress_orig_box = 0u;
-    if (!c->overlay_active) return 0u;
+    if (!c->overlay_active && !c->zoom.pending) return 0u;
     if (view_id != SHOOTING_VIEW_ID) {
-        c->overlay_active = 0u; c->prev_hud_drawn = 0u;
-
+        c->overlay_active = 0u;
         return 0u;
     }
 
@@ -509,9 +494,15 @@ static __attribute__((noinline)) uint64_t do_hide(const uint32_t *ft, ZfSplitCtr
     if (!safe_can_read_dram((uint64_t)(uintptr_t)surface, 0x118u)) { rc = 2u; goto out_unlock; }
 
     uint32_t checked_layout;
-    if (is_clean_liveview(view_id,1u,&checked_layout)!=1) {
-        c->overlay_active=0u;
-        c->prev_hud_drawn=0u;
+    uint64_t view = 0u;
+    if (!safe_copy_dram(ADDR_CURRENT_VIEW_PTR,&view,8u) || view!=c->active_view ||
+        (uintptr_t)surface!=c->active_surface) goto out_unlock;
+    if (CALL(FN_VIEW_ID,uint32_t (*)(void *))((void *)(uintptr_t)view)!=SHOOTING_VIEW_ID ||
+        CALL(FN_VIEW_STATE,uint32_t (*)(void *))((void *)(uintptr_t)view)!=1u) goto out_unlock;
+    int page=sp_live_page(view_id,1u,&checked_layout);
+    if (page<0) goto out_unlock;
+    if (!c->overlay_active && !c->zoom.phase) {
+        c->zoom.pending=0u;
         goto out_unlock;
     }
     uint32_t dev = c->active_dev;
@@ -519,13 +510,30 @@ static __attribute__((noinline)) uint64_t do_hide(const uint32_t *ft, ZfSplitCtr
     const uint32_t *bound = (const uint32_t *)(const void *)((uint8_t *)surface + 0x108u);
     if (bound[0] != 1u || bound[1] != dev || bound[2] != target ||
         CALL(FN_GLOBAL_TGT, uint32_t (*)(uint32_t))(GLOBAL_SURFACE_INDEX) != target) {
-        c->overlay_active = 0u;
+        c->overlay_active = c->zoom.pending = 0u;
         goto out_unlock; /* Already handed to another view. Never clear it. */
+    }
+    if (c->yielded) {
+        if (!c->cfg_mode) c->overlay_active=c->yielded=0u;
+        goto out_unlock;
+    }
+    if (page==0) {
+        if (checked_layout==99u) goto out_unlock;
+        /* Never clear dialog pixels or disable a shared target. Withdraw
+           only the exact surface that we made visible ourselves. */
+        if (c->overlay_active && !c->orig_visible && !c->parked &&
+            (plane_flags(ft,surface,dev,target)&SP_VISIBLE)) {
+            CALL(FN_GUI_SET_VIS, void (*)(void *,uint32_t))(surface,0u);
+            c->parked=1u;
+        }
+        c->suppress_orig_box=0u;
+        goto out_unlock;
     }
     uint16_t vp[4] = { 0u, 0u, 0u, 0u };
     if (!(CALL(FN_BACKING_RECT, uint32_t (*)(uint32_t, uint32_t, uint32_t, void *))(dev, 1u, target, vp) & 1u) ||
         vp[0] >= vp[2] || vp[1] >= vp[3] || vp[2] > 4096u || vp[3] > 4096u) { rc = 3u; goto out_unlock; }
 
+    if (!sp_viewport_ok(dev,vp[2],vp[3])) { rc = 6u; goto out_unlock; }
     CALL(FN_GUI_BIND, void (*)(void *))(surface);
     uint32_t dims = CALL(FN_GUI_DIMS, uint32_t (*)(void *))(surface);
     uint32_t surf_w = dims & 0xffffu, surf_h = dims >> 16;
@@ -541,18 +549,22 @@ static __attribute__((noinline)) uint64_t do_hide(const uint32_t *ft, ZfSplitCtr
     CALL(FN_VG_GETFV, void (*)(uint32_t, int32_t, void *))(0x1121u, 4, old_clear);
     CALL(FN_VG_SETI, void (*)(uint32_t, int32_t))(0x1131u, 0);
     CALL(FN_VG_SETFV, void (*)(uint32_t, int32_t, const void *))(0x1121u, 4, zero_clear);
-    clear_trail(ft, &c->trail, 0u);
-    if (c->prev_hud_drawn)
+    SpHistory *hist=history_for(c,dev,target,dims);
+    clear_trail(ft, &hist->trail, 0u);
+    if (hist->hud)
         CALL(FN_VG_CLEAR, void (*)(int32_t, int32_t, int32_t, int32_t))(
             (int32_t)vp[0]+12, (int32_t)(surf_h-vp[3])+12, ZF_SP_HUD_W, ZF_SP_HUD_H);
     CALL(FN_VG_SETFV, void (*)(uint32_t, int32_t, const void *))(0x1121u, 4, old_clear);
     CALL(FN_VG_SETI, void (*)(uint32_t, int32_t))(0x1131u, (int32_t)saved_sc);
     CALL(FN_GFX_RELEASE, void (*)(void))();
 
-    CALL(FN_TGT_ENABLE, void (*)(uint32_t, uint32_t, uint32_t, uint32_t))(dev, 1u, target, c->orig_target_enabled);
-    CALL(FN_GUI_SET_VIS, void (*)(void *, uint32_t))(surface, c->orig_visible);
-    c->overlay_active = 0u; c->prev_hud_drawn = 0u;
-
+    if (c->overlay_active) {
+        if (!c->orig_target_enabled) CALL(FN_TGT_ENABLE, void (*)(uint32_t, uint32_t, uint32_t, uint32_t))(dev, 1u, target, 0u);
+        if (!c->orig_visible) CALL(FN_GUI_SET_VIS, void (*)(void *, uint32_t))(surface, 0u);
+        c->overlay_active = 0u;
+    }
+    if (c->zoom.pending) --c->zoom.pending;
+    if (!c->zoom.pending) hist->hud = 0u;
 
     CALL(FN_MUTEX_REL, void (*)(void *))(mtx);
     CALL(FN_COMP_SUBMIT, void (*)(void *, uint32_t, uint32_t))(
@@ -583,34 +595,76 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     }
     if (c->cfg_reset_filter & 2u) {
         c->progress = c->draw_error = c->page_unknown = c->diag_dev = 0u;
+
         c->cfg_reset_filter &= ~2u;
     }
     if (c->cfg_reset_filter) {
         c->cfg_reset_filter = 0u;
-        reset_filter(c);
+        c->split.point = UINT32_MAX;
     }
 
     uint32_t view_id, view_state, layout_mode;
     uint64_t initial_view=query_view(ft, &view_id, &view_state);
-    c->view_id = view_id;
 
-    int page_result = is_clean_liveview(view_id, view_state, &layout_mode);
-    int clean = page_result == 1;
-    c->layout_mode = layout_mode;
+    int page_result = sp_live_page(view_id, view_state, &layout_mode);
+    uint32_t app_state = sp_applv_state();
+    uint32_t dev = query_active_dev(ft);
+    uint32_t mode = c->cfg_mode;
+    int is_loupe = mode==ZF_SP_MODE_MF_LOUPE || mode==ZF_SP_MODE_MF_LOUPE_DBG;
+    uint64_t afbase = ADDR_AF_BASE; __asm__("" : "+r"(afbase));
+    uint32_t rf = 0xffu;
+    (void)safe_copy_dram(afbase + 0x8cu, &rf, 4u);
+    int owner = c->overlay_active && c->active_view==initial_view && c->active_dev==dev;
+    int shooting = view_id==SHOOTING_VIEW_ID && view_state==1u;
+    uint32_t nav=shooting && mode ? sp_nav_bits() : SP_NAV_UNKNOWN;
+    int inset=sp_nav_active(nav);
+    int native_zoom = shooting && (sp_native_zoom(app_state,layout_mode) || inset);
+    if (!shooting || !mode) c->zoom.phase=c->zoom.saw_nav=0u;
+    if (shooting && mode) c->seen |= (app_state==17u) | ((layout_mode==9u)<<1) | (inset<<5);
+    int held = sp_zoom_hold(&c->zoom, native_zoom && mode,
+        page_result==SP_PAGE_LIVE && app_state!=UINT32_MAX, now, inset, nav!=SP_NAV_UNKNOWN);
+    int clean = page_result==SP_PAGE_LIVE && !held;
+    if (!held || page_result<=0 || initial_view!=c->active_view)
+        c->zoom.pending=0u;
+    if (initial_view && c->active_view != initial_view) {
+        c->overlay_active=c->suppress_orig_box=c->yielded=c->parked=0u;
+        c->active_surface=0u;
+    }
     uint32_t progress = view_id != SHOOTING_VIEW_ID ? 1u : view_state != 1u ? 2u :
         (layout_mode != 0u && layout_mode != 10u) ? 3u : !clean ? 4u : 5u;
 
     uint32_t focus_mode = CALL(FN_PROP_GET, uint32_t (*)(uint32_t))(0x1f25u);
-    c->focus_mode = focus_mode;
 
-    uint32_t dev = query_active_dev(ft);
-    c->dev = dev;
+    if (dev!=c->active_dev) c->zoom.pending=0u;
 
-    uint32_t mode = c->cfg_mode;
-    if (mode == ZF_SP_MODE_MF_LOUPE_DBG && view_id == SHOOTING_VIEW_ID &&
-        view_state == 1u && (clean || layout_mode == 9u) &&
-        (uint32_t)(now - c->probe_ms) >= 200u) {
-        uint32_t z = layout_mode == 9u;
+
+    /* A separate read-only sample, including when the loupe is absent.
+       Read the five logical surfaces and their mapped physical targets.
+       Do not bind or initialize a surface in this path. */
+    if (mode == ZF_SP_MODE_MF_LOUPE_DBG && shooting &&
+        (dev==1u || dev==4u) && now-c->probe_ms>=100u) {
+        void *lock=(void *)(uintptr_t)ADDR_GUI_MUTEX;
+        CALL(FN_MUTEX_ACQ, void (*)(void *))(lock);
+        uint32_t masks=0u;
+        for (unsigned i=0;i<5;i++) {
+            void *s=CALL(FN_GLOBAL_SURF,void *(*)(void *,uint32_t))(0,i);
+            uint32_t target=CALL(FN_GLOBAL_TGT,uint32_t (*)(uint32_t))(i);
+            if (!safe_can_read_dram((uintptr_t)s,0x118u) || target>4u) {
+                masks=UINT32_MAX;
+                break;
+            }
+            uint32_t bits=plane_flags(ft,s,dev,target);
+            masks |= ((bits&1u) | ((bits&2u)<<4))<<i;
+        }
+        CALL(FN_MUTEX_REL, void (*)(void *))(lock);
+        if (masks!=UINT32_MAX)
+            sp_note_ui(c,(nav<<27)|(dev<<24)|((app_state&255u)<<16)|((layout_mode&31u)<<11)|
+                       ((page_result>0)<<10)|masks,now);
+        c->probe_ms=now;
+    }
+    if (mode == ZF_SP_MODE_MF_LOUPE && shooting && (clean || native_zoom) &&
+        now-c->probe_ms>=200u) {
+        uint32_t z = native_zoom!=0;
         uint64_t a = 0, b = 0;
         c->probe[z][0] = display_size(DISP_UNIT0_BASE, &a);
         c->probe[z][1] = display_size(DISP_UNIT1_BASE, &b);
@@ -620,17 +674,33 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     }
     int selected = c->cfg_display == 0u || (c->cfg_display == 1u && dev == 4u) ||
                    (c->cfg_display == 2u && dev == 1u);
+
     int want_active = selected && (mode != ZF_SP_MODE_OFF) && clean && (focus_mode == 0u);
-    c->status_flags = clean ? 1u : 0u;
     if (clean && focus_mode == 0u) progress = selected ? 7u : 6u;
     if (!want_active || dev != c->latch_dev || c->cfg_guard) {
+        if (want_active && dev!=c->latch_dev) sp_pause_follow(c,dev);
+        c->idle_view.view = 0u;
         c->gate.open = c->gate.streak = 0u;
         c->gate.last_seq = c->hook_seq;
     }
     if (want_active && !c->cfg_guard && (dev == 1u || dev == 4u)) {
         uint16_t count = 0u;
-        (void)safe_copy_dram(ADDR_FB_MAIN_COUNT, &count, 2u);
-        int gate = sp_box_gate(&c->gate, count, c->hook_seq, now);
+        int readable = safe_copy_dram(ADDR_FB_MAIN_COUNT, &count, 2u);
+        uint32_t seq = c->hook_seq;
+        int quiet = readable && !count && seq == c->gate.last_seq && !(seq & 1u);
+        int gate = sp_box_gate(&c->gate, count, seq, now);
+        /* Green confirmation and point motion may both pause stock box
+           paints. Keep rendering while our last good frame still owns it. */
+        if (gate!=SP_SHOW && sp_keep_loupe(is_loupe && want_active,
+            owner && (c->suppress_orig_box==dev || c->yielded),
+            readable, count)) gate=SP_SHOW;
+        int qualified = sp_idle_ready(&c->idle_view,initial_view,now);
+        if (dev==1u && is_loupe && readable && count<=16u && gate!=SP_SHOW &&
+            (qualified || (quiet && gate==SP_HIDE))) {
+            uint64_t source = 0u;
+            if (!display_size(DISP_UNIT1_BASE,&source)) display_size(DISP_UNIT0_BASE,&source);
+            if (sp_idle_live(&c->idle_view, initial_view, source, now)) gate = SP_SHOW;
+        } else c->idle_view.view = 0u;
         if (gate == SP_HOLD) return 0u;
         if (gate == SP_HIDE) {
             want_active = 0;
@@ -644,38 +714,57 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
         c->page_unknown = page_result < 0;
     }
 
-    if (!want_active || c->latch_dev != dev) {
-        c->latched_valid = 0u;
-        c->latch_dev = dev;
+    if (!want_active && owner && c->suppress_orig_box==dev && shooting) {
+        uint32_t reason = held ? 1u : !clean ? 2u : focus_mode ? 3u : 4u;
+        sp_note_pause(c,reason,app_state,layout_mode,rf);
     }
+    if (!want_active) sp_pause_follow(c,0u);
+    /* Ignore positions produced by panning the native inset. Keep the
+       last user-selected Follow location across requalification. */
+    if (!want_active && is_loupe && c->confirmed_xy && !c->cfg_position)
+        c->resume=1u;
+    if (c->resume && !want_active) c->last_hook_seq=c->hook_seq;
     if (!want_active) {
-        c->draw_frames = c->source_changes = c->sample_miss = 0u;
-        reset_filter(c);
+        c->sample_miss = 0u;
         /* The dialog now owns the GUI pixels. A transparent clear here
            erases its text. Let the owner repaint, resume on a clean page. */
+        if (held && page_result>0 && (owner || c->zoom.pending)) {
+            if (native_zoom && owner) c->zoom.pending=SP_TRAIL;
+            return do_hide(ft, c, view_id);
+        }
         if (!clean) {
+            /* Retain ownership through transient page changes. Do not
+               touch the surface until both page and binding are verified. */
             c->suppress_orig_box=0u;
-            c->overlay_active=0u;
-            c->prev_hud_drawn=0u;
             if (view_id==SHOOTING_VIEW_ID && view_state==1u && c->progress<7u) {
                 c->progress=progress;
                 c->page_unknown=page_result<0;
             }
+            if (owner && shooting && page_result==0 && layout_mode!=99u)
+                return do_hide(ft,c,view_id);
             return 0u;
         }
+        if (dev!=c->active_dev) { c->suppress_orig_box=0u; return 0u; }
         return do_hide(ft, c, view_id);
     }
 
-    int is_loupe = (mode == ZF_SP_MODE_MF_LOUPE || mode == ZF_SP_MODE_MF_LOUPE_DBG);
     int want_dbg = (mode == ZF_SP_MODE_MF_LOUPE_DBG || mode == ZF_SP_MODE_MF_SPLIT_DBG);
 
     /* Update exact atomic full-screen focus-box latch */
-    update_latched_focus(ft, c, dev);
+    int resume=c->resume && c->confirmed_xy && is_loupe && !c->cfg_position;
+    if (resume) {
+        c->resume=0u;
+        c->last_hook_seq=c->hook_seq;
+        c->follow.poll=c->follow.pending=0u;
+    } else update_latched_focus(ft, c, dev);
     uint32_t cx_q12 = c->latched_valid ? c->latched_cx_q12 : 2048u;
     uint32_t cy_q12 = c->latched_valid ? c->latched_cy_q12 : 2048u;
 
     int fixed = is_loupe && c->cfg_position == 1u;
-    if (fixed) cx_q12 = cy_q12 = 2048u;
+    if (fixed) {
+        c->follow.rebased = c->follow.box = 0u;
+        cx_q12 = cy_q12 = 2048u;
+    }
 
     /* Query display backing rect FIRST so we know exact vw/vh for magnification math! */
     uint32_t target = CALL(FN_GLOBAL_TGT, uint32_t (*)(uint32_t))(GLOBAL_SURFACE_INDEX);
@@ -695,14 +784,20 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     dst_size &= ~1u;
 
     /* Read rangefinder & PDAF */
-    uint64_t afbase = ADDR_AF_BASE; __asm__("" : "+r"(afbase));
     int16_t cr[2] = { 14, 8 };
     int grid_ok = safe_copy_dram(afbase, cr, 4u);
+    if (resume) {
+        c->latched_valid=1u;
+        cx_q12=c->latched_cx_q12=(c->confirmed_xy-1u)&4095u;
+        cy_q12=c->latched_cy_q12=(c->confirmed_xy-1u)>>12;
+        c->follow.box=c->follow.rebased=0u;
+    }
+    int estimated = is_loupe && !fixed &&
+        sp_follow_grid(&c->follow,grid_ok,cr[0],cr[1],&cx_q12,&cy_q12);
+    if (is_loupe && c->follow.rebased && !estimated) c->sample_dev=0u;
+    if (is_loupe) sp_grid_pace(&c->follow,estimated,now,&cx_q12,&cy_q12);
     c->center_match = (uint32_t)(is_loupe && !fixed && c->latched_valid &&
         sp_at_center(grid_ok, cr[0], cr[1], cx_q12, cy_q12));
-    uint32_t rf = 0xffu;
-    (void)safe_copy_dram(afbase + 0x8cu, &rf, 4u);
-    c->rf_state = rf;
 
     /* Sample LiveView NV12 crop (Loupe mode keeps full native step=1 even on EVF for razor-sharp zoom!) */
     int32_t lv_cx = (int32_t)(ZF_SP_LV_CROP_W / 2u), lv_cy = (int32_t)(ZF_SP_LV_CROP_H / 2u);
@@ -712,7 +807,11 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     if (lv_ok) c->sample_miss = 0u;
     else if (is_loupe && c->overlay_active && c->active_dev == dev &&
              c->suppress_orig_box && ++c->sample_miss <= 2u) return 0u;
-    if (lv_ok) c->status_flags |= 4u;
+    if (is_loupe && !lv_ok) {
+        if (c->confirmed_xy && !fixed) c->resume=1u;
+        if (owner) sp_note_pause(c,5u,app_state,layout_mode,rf);
+        return do_hide(ft, c, view_id);
+    }
 
     const uint8_t *lv_y = lv_ok ? (shm + ZF_SP_SHM_LV_OFF) : 0;
     const uint8_t *lv_uv = lv_ok ? (shm + ZF_SP_SHM_LV_OFF + ZF_SP_LV_Y_BYTES) : 0;
@@ -731,142 +830,54 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
 
     if (is_loupe) {
         int32_t loupe_step_q8 = (int32_t)sp_zoom_step(nat_step_q8, c->cfg_zoom);
-        sp_render_k2_loupe(reticle_rgba, lv_y, lv_uv, lv_cx, lv_cy, loupe_step_q8, c->rings_ready, c->cfg_peak);
+        uint32_t key=1u+(cx_q12 | (cy_q12<<12));
+        if (fixed && grid_ok) key=1u+((uint32_t)(uint16_t)cr[0] | ((uint32_t)(uint16_t)cr[1]<<16));
+        in_focus=sp_green(&c->green_last,&c->green_point,now,key,rf);
+        sp_render_k2_loupe(reticle_rgba, lv_y, lv_uv, lv_cx, lv_cy, loupe_step_q8,
+                           c->rings_ready, c->cfg_peak, in_focus);
         c->rings_ready = 1u;
     } else {
+        c->green_point = 0u;
         c->rings_ready = 0u;
         /* Classic Type K2 Split-Prism + 100%-transparent-on-focus Microprism */
         int32_t raw_def = ZF_SP_DEFOCUS_INVALID;
-        int has_def = 0;
+        uint32_t source = 0u;
         uint64_t pbase = ADDR_PDAF_STATE_BASE; __asm__("" : "+r"(pbase));
-        if (cr[0] >= 0 && cr[0] < 29 && cr[1] >= 0 && cr[1] < 17) {
+        if (grid_ok && cr[0] >= 0 && cr[0] < 29 && cr[1] >= 0 && cr[1] < 17) {
             uint64_t ptrs[2];
             if (safe_copy_dram(pbase + 0xc8u, ptrs, 16u)) {
                 uint32_t idx = (uint32_t)cr[1] * 29u + (uint32_t)cr[0];
                 uint8_t vb = 0xffu; int32_t dv = ZF_SP_DEFOCUS_INVALID;
                 if (safe_copy_dram(ptrs[1] + idx, &vb, 1u) && safe_copy_dram(ptrs[0] + (uint64_t)idx * 4u, &dv, 4u) &&
                     vb <= 1u && dv != ZF_SP_DEFOCUS_INVALID) {
-                    raw_def = dv; has_def = 1;
+                    raw_def = dv; source = 1u;
                 }
             }
         }
-        if (!has_def) {
+        if (!source) {
             int32_t filt_d = ZF_SP_DEFOCUS_INVALID;
             if (safe_copy_dram(pbase + 0x24u, &filt_d, 4u) && filt_d != ZF_SP_DEFOCUS_INVALID) {
-                raw_def = filt_d; has_def = 1;
+                raw_def = filt_d; source = 2u;
             }
         }
-        if (!has_def) {
+        if (!source) {
             int32_t sel_d = ZF_SP_DEFOCUS_INVALID;
             if (safe_copy_dram(ADDR_PDAF_SEL_DEFOCUS_I32, &sel_d, 4u) && sel_d != ZF_SP_DEFOCUS_INVALID) {
-                raw_def = sel_d; has_def = 1;
+                raw_def = sel_d; source = 3u;
             }
         }
 
-        uint32_t edge_energy = 0u, hf_sharp = 0u;
-        if (lv_ok) sp_analyze_lv_sharpness(lv_y, lv_cx, lv_cy, &edge_energy, &hf_sharp);
-        c->last_edge_energy = edge_energy;
-        c->last_hf_sharp = hf_sharp;
-
-        uint32_t sens = c->cfg_sens;
-        int32_t div = (sens == ZF_SP_SENS_HIGH) ? 32 : (sens == ZF_SP_SENS_LOW) ? 120 : 64;
-        int32_t lock_enter = (sens == ZF_SP_SENS_HIGH) ? 1100 : (sens == ZF_SP_SENS_LOW) ? 2800 : 1800;
-        int32_t lock_exit  = (sens == ZF_SP_SENS_HIGH) ? 2200 : (sens == ZF_SP_SENS_LOW) ? 4600 : 3200;
-
-        uint32_t flips = 0u;
-        int32_t med_def = 0;
-        int valid = 0;
-        if (has_def) { valid = 1; med_def = push_hist_and_analyze(c, raw_def, &flips); }
-        else if (rf == 2u || rf == 3u) {
-            valid = 1;
-            med_def = push_hist_and_analyze(c, (rf == 2u) ? (-96 * div) : (96 * div), &flips);
-        }
-
-        int32_t abs_med = sp_iabs(med_def);
-        if (rf == 1u) { if (c->rf_in_streak < 20u) ++c->rf_in_streak; c->rf_out_streak = 0u; }
-        else { c->rf_in_streak = 0u; if (c->rf_out_streak < 20u) ++c->rf_out_streak; }
-
-        if (valid && (abs_med <= lock_enter || (flips >= 2u && abs_med <= lock_exit))) {
-            if (c->lock_quiet_streak < 20u) ++c->lock_quiet_streak;
-        } else c->lock_quiet_streak = 0u;
-
-        if (!c->focus_locked) {
-            if (c->rf_in_streak >= 2u || c->lock_quiet_streak >= 3u) c->focus_locked = 1u;
-        } else {
-            if (c->rf_out_streak >= 5u && valid && abs_med > lock_exit && flips == 0u) c->focus_locked = 0u;
-        }
-
-        int32_t target_shift_q4 = c->smooth_shift_q4;
-        if (c->focus_locked) target_shift_q4 = 0;
-        else if (valid) {
-            if (abs_med <= lock_enter && rf != 2u && rf != 3u) target_shift_q4 = 0;
-            else {
-                int32_t s = med_def / div;
-                if (s > 256) s = 256;
-                if (s < -256) s = -256;
-                target_shift_q4 = s;
-            }
-        }
-
-        if (c->focus_locked) {
-            if (sp_iabs(c->smooth_shift_q4) <= 6) c->smooth_shift_q4 = 0;
-            else c->smooth_shift_q4 = (c->smooth_shift_q4 * 2) / 5;
-            c->have_smooth = 1u; c->dir_streak = 0;
-        } else if (valid) {
-            if (!c->have_smooth) {
-                c->smooth_shift_q4 = target_shift_q4; c->prev_med_shift_q4 = target_shift_q4; c->have_smooth = 1u;
-            } else {
-                int32_t step_in = target_shift_q4 - c->prev_med_shift_q4;
-                c->prev_med_shift_q4 = target_shift_q4;
-                if (step_in > 3) c->dir_streak = (c->dir_streak > 0) ? (c->dir_streak < 8 ? c->dir_streak + 1 : 8) : 1;
-                else if (step_in < -3) c->dir_streak = (c->dir_streak < 0) ? (c->dir_streak > -8 ? c->dir_streak - 1 : -8) : -1;
-                else c->dir_streak = 0;
-
-                int32_t diff = target_shift_q4 - c->smooth_shift_q4;
-                int32_t adiff = sp_iabs(diff);
-                if ((lv_ok && edge_energy < 10u) || flips >= 2u) {
-                    if (adiff >= 24) {
-                        int32_t s = diff / 10;
-                        if (s > 3) s = 3;
-                        if (s < -3) s = -3;
-                        c->smooth_shift_q4 += s;
-                    }
-                } else if (adiff >= 5) {
-                    int32_t max_step, delta;
-                    if (sp_iabs(c->dir_streak) >= 1) {
-                        delta = (diff * 2) / 3;
-                        max_step = 40; /* Crisp, responsive manual ring glide */
-                    } else {
-                        delta = diff / 5;
-                        if (delta == 0) delta = (diff > 0) ? 1 : -1;
-                        max_step = 10;
-                    }
-                    if (delta > max_step) delta = max_step;
-                    if (delta < -max_step) delta = -max_step;
-                    c->smooth_shift_q4 += delta;
-                }
-            }
-        } else {
-            c->smooth_shift_q4 = (c->smooth_shift_q4 * 7) / 8;
-            if (sp_iabs(c->smooth_shift_q4) < 4) c->smooth_shift_q4 = 0;
-        }
-
-        in_focus = (c->focus_locked && sp_iabs(c->smooth_shift_q4) <= 6) ? 1u : 0u;
-        uint32_t pdaf_blur = ((uint32_t)sp_iabs(c->smooth_shift_q4) * 255u) / 220u;
-        if (pdaf_blur > 255u) pdaf_blur = 255u;
-        uint32_t target_blur = in_focus ? 0u : pdaf_blur;
-        if (!in_focus && lv_ok && edge_energy >= 8u) {
-            uint32_t opt_blur = (hf_sharp >= 135u) ? 0u : ((135u - hf_sharp) * 255u) / 135u;
-            target_blur = (pdaf_blur * 2u + opt_blur) / 3u;
-        }
-        c->smooth_blur = in_focus ? 0u : ((c->smooth_blur * 3u + target_blur + 2u) >> 2);
-
+        uint32_t edge_energy = lv_ok ? sp_edge_energy(lv_y, lv_cx, lv_cy) : 0u;
+        uint32_t point = (cx_q12 << 16) | cy_q12;
+        sp_split_step(&c->split, now, point, source, raw_def, rf, c->cfg_sens, edge_energy);
+        in_focus = c->split.confirmed && !c->split.shift;
         sp_render_k2_screen(reticle_rgba, lv_y, lv_uv, lv_cx, lv_cy,
-                            (int32_t)nat_step_q8,
-                            c->smooth_shift_q4, c->smooth_blur, in_focus, (uint32_t)valid);
+                            (int32_t)nat_step_q8, c->split.shift,
+                            c->split.prism * 50u, in_focus, c->split.shift != 0);
     }
 
     if (query_active_dev(ft)!=dev) {
+        if (c->confirmed_xy && !fixed && is_loupe) c->resume=1u;
         c->suppress_orig_box=0u;
         return 5u;
     }
@@ -881,8 +892,10 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     uint32_t current_layout;
     uint64_t current_view = 0u;
     if (!safe_copy_dram(ADDR_CURRENT_VIEW_PTR,&current_view,8u) || current_view!=initial_view ||
-        is_clean_liveview(view_id,view_state,&current_layout)!=1 ||
-        current_layout!=layout_mode ||
+        CALL(FN_VIEW_ID,uint32_t (*)(void *))((void *)(uintptr_t)current_view)!=SHOOTING_VIEW_ID ||
+        CALL(FN_VIEW_STATE,uint32_t (*)(void *))((void *)(uintptr_t)current_view)!=1u ||
+        sp_live_page(view_id,view_state,&current_layout)!=SP_PAGE_LIVE ||
+        current_layout!=layout_mode || sp_applv_state()==17u || sp_nav_active(sp_nav_bits()) ||
         CALL(FN_GLOBAL_TGT, uint32_t (*)(uint32_t))(GLOBAL_SURFACE_INDEX)!=target) {
         rc=5u; goto out_unlock;
     }
@@ -896,7 +909,30 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     if (!sp_viewport_ok(dev,vp[2],vp[3])) { rc=6u; goto out_unlock; }
     /* FIXED: Nikon surface +0x108 = layer(1), +0x10c = dev(1=LCD, 2=HDMI, 4=EVF), +0x110 = target! */
     uint32_t *sb = (uint32_t *)(void *)((uint8_t *)surface + 0x108u);
-    if (sb[0] != 1u || sb[1] != dev || sb[2] != target) {
+    int switched = !owner || c->active_target!=target || c->active_surface!=(uintptr_t)surface;
+    int rebound=sb[0]!=1u || sb[1]!=dev || sb[2]!=target;
+    int same=c->active_surface==(uintptr_t)surface && c->active_view==initial_view &&
+             c->active_dev==dev && c->active_target==target;
+    uint32_t before=plane_flags(ft,surface,dev,target);
+    int handoff=c->overlay_active && c->active_surface==(uintptr_t)surface &&
+                c->active_view==initial_view && c->active_dev!=dev &&
+                sb[0]==1u && sb[1]==c->active_dev && sb[2]==c->active_target;
+    /* Neither take a newly assigned visible surface nor re-enable an
+       originally stock-owned bit when leaving native magnification. */
+    if ((owner && (switched || rebound)) ||
+        (rebound && !handoff && sb[0]==1u && sb[1] && (before&SP_VISIBLE))) {
+        c->seen |= 16u;
+        if (c->suppress_orig_box) sp_note_pause(c,8u,app_state,layout_mode,rf);
+        c->yielded=1u;
+        goto out_unlock;
+    }
+    if (switched && same &&
+        ((c->orig_visible && !(before&SP_VISIBLE)) ||
+         (c->orig_target_enabled && !(before&SP_ENABLED)))) {
+        c->seen |= (SP_BOTH^before)<<2;
+        goto out_unlock;
+    }
+    if (rebound) {
         uint64_t desc[16];
         for (uint32_t i = 0u; i < 16u; ++i) desc[i] = 0u;
         uint8_t *db = (uint8_t *)desc;
@@ -910,14 +946,14 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
         if (sb[0] != 1u || sb[1] != dev || sb[2] != target) { rc = 3u; goto out_unlock; }
     }
 
-    int switched = (!c->overlay_active || c->active_dev != dev || c->active_target != target);
-    if (switched) {
-        if (c->trail_dev != dev || c->trail_target != target) {
-            for (uint32_t k = 0; k < SP_TRAIL; ++k) c->trail.rect[k] = 0u;
-            c->trail_dev = dev;
-            c->trail_target = target;
-        }
-        c->prev_hud_drawn = 0u;
+    uint32_t flags=rebound ? plane_flags(ft,surface,dev,target) : before;
+    unsigned acquire=sp_plane_action(!switched,flags | (!switched && c->parked ? SP_VISIBLE : 0u));
+    if (acquire==SP_YIELD) {
+        if (c->suppress_orig_box) sp_note_pause(c,7u,app_state,layout_mode,rf);
+        c->seen |= (SP_BOTH^flags)<<2;
+        c->yielded=1u;
+        c->suppress_orig_box=0u;
+        goto out_unlock;
     }
 
     CALL(FN_GUI_BIND, void (*)(void *))(surface);
@@ -929,7 +965,6 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
     }
 
     uint32_t vw = (uint32_t)(vp[2] - vp[0]), vh = (uint32_t)(vp[3] - vp[1]);
-    c->vp_w = vw; c->vp_h = vh;
 
     dst_size = (vh * 33u) / 100u;
     if (dst_size < 160u) dst_size = 160u;
@@ -956,16 +991,24 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
         p = append_i32(hud_text, p, sizeof(hud_text), c->last_full_cy);
         p = append_str(hud_text, p, sizeof(hud_text), "/");
         p = append_i32(hud_text, p, sizeof(hud_text), c->last_canvas_h);
-        p = append_str(hud_text, p, sizeof(hud_text), " G:");
+        p = append_str(hud_text, p, sizeof(hud_text), estimated ? " E:" : " G:");
         p = append_i32(hud_text, p, sizeof(hud_text), grid_ok ? cr[0] : -1);
         p = append_str(hud_text, p, sizeof(hud_text), ",");
         p = append_i32(hud_text, p, sizeof(hud_text), grid_ok ? cr[1] : -1);
         p = append_str(hud_text, p, sizeof(hud_text), " D:");
         p = append_i32(hud_text, p, sizeof(hud_text), dst_y + (int32_t)(dst_size/2u) - (int32_t)(vh/2u));
-        p = append_str(hud_text, p, sizeof(hud_text), " R:");
-        p = append_i32(hud_text, p, sizeof(hud_text), (int32_t)c->draw_rate);
-        p = append_str(hud_text, p, sizeof(hud_text), " B:");
-        p = append_i32(hud_text, p, sizeof(hud_text), (int32_t)c->source_rate);
+        p = append_str(hud_text, p, sizeof(hud_text), " T:");
+        p = append_i32(hud_text, p, sizeof(hud_text), (int32_t)((now/100u)%1000u));
+        p = append_str(hud_text, p, sizeof(hud_text), " N:");
+        p = append_i32(hud_text, p, sizeof(hud_text), (int32_t)nav);
+        if (is_loupe) {
+            p = append_str(hud_text,p,sizeof(hud_text)," A");
+            p = append_i32(hud_text,p,sizeof(hud_text),app_state<=35u ? (int32_t)app_state : -1);
+            p = append_str(hud_text,p,sizeof(hud_text),"L");
+            p = append_i32(hud_text,p,sizeof(hud_text),(int32_t)layout_mode);
+            p = append_str(hud_text,p,sizeof(hud_text),"F");
+            p = append_i32(hud_text,p,sizeof(hud_text),rf<=3u ? (int32_t)rf : -1);
+        }
         sp_render_hud((uint32_t *)(void *)(shm + ZF_SP_SHM_HUD_OFF), hud_text, in_focus);
     }
 
@@ -990,36 +1033,51 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
 
 
 
-    if (c->prev_hud_drawn && !want_hud) {
+    SpHistory *hist=history_for(c,dev,target,dims);
+    if (hist->hud && !want_hud) {
         CALL(FN_VG_CLEAR, void (*)(int32_t, int32_t, int32_t, int32_t))(
             (int32_t)vp[0]+12, (int32_t)(surf_h-vp[3])+12, ZF_SP_HUD_W, ZF_SP_HUD_H);
-        c->prev_hud_drawn = 0u;
+        hist->hud = 0u;
     }
     /* Replace our pixels instead of compositing a translucent ring
        over the previous ring every frame. */
     uint32_t rp[5] = { ZF_SP_RETICLE_W, ZF_SP_RETICLE_H, left, bottom, scale_f32 };
-    uint32_t vg_err = vg_draw_layer(ft, shm + ZF_SP_SHM_RETICLE_OFF, rp, &c->trail, cur_pack);
-    if (!vg_err) sp_push_rect(&c->trail, cur_pack);
+    uint32_t vg_err = vg_draw_layer(ft, shm + ZF_SP_SHM_RETICLE_OFF, rp, &hist->trail, (switched || c->parked) ? 0u : cur_pack);
+    if (!vg_err) sp_record_rect(hist,cur_pack,now);
 
     if (!vg_err && want_hud) {
         uint32_t hp[5] = { ZF_SP_HUD_W, ZF_SP_HUD_H,
                            (uint32_t)vp[0] + 12u,
                            surf_h - (uint32_t)vp[1] - ((vh - ZF_SP_HUD_H - 12u) + ZF_SP_HUD_H), 0x3f800000u };
         vg_err = vg_draw_layer(ft, shm + ZF_SP_SHM_HUD_OFF, hp, 0, 0);
-        c->prev_hud_drawn = 1u;
+        hist->hud = 1u;
     }
 
     CALL(FN_VG_SETFV, void (*)(uint32_t, int32_t, const void *))(0x1121u, 4, old_clear);
     for (uint32_t i = 7u; i-- > 0u; ) CALL(FN_VG_SETI, void (*)(uint32_t, int32_t))(keys[i], (int32_t)saved[i]);
     CALL(FN_GFX_RELEASE, void (*)(void))();
 
-    if (switched) {
-        c->orig_visible = CALL(FN_GUI_GET_VIS, uint32_t (*)(void *))(surface) & 1u;
-        c->orig_target_enabled = CALL(FN_TGT_ENABLED, uint32_t (*)(uint32_t, uint32_t, uint32_t))(dev, 1u, target);
+    c->yielded=0u;
+    if (switched && !vg_err) {
+        /* A global surface can survive LCD/EVF rebinding. Do not treat
+           our previous SET_VIS(1) as stock ownership after that switch. */
+        if (!handoff) c->orig_visible = before&1u;
+        c->orig_target_enabled = flags>>1;
+        c->active_view = initial_view;
+        c->active_surface=(uintptr_t)surface;
         c->active_dev = dev; c->active_target = target; c->overlay_active = 1u;
+        if (acquire & SP_ENABLED)
+            CALL(FN_TGT_ENABLE, void (*)(uint32_t, uint32_t, uint32_t, uint32_t))(dev, 1u, target, 1u);
+        if (acquire & SP_VISIBLE)
+            CALL(FN_GUI_SET_VIS, void (*)(void *, uint32_t))(surface, 1u);
     }
-    CALL(FN_TGT_ENABLE, void (*)(uint32_t, uint32_t, uint32_t, uint32_t))(dev, 1u, target, 1u);
-    CALL(FN_GUI_SET_VIS, void (*)(void *, uint32_t))(surface, 1u);
+    if (!vg_err && c->parked) {
+        if (!switched && !(flags&SP_VISIBLE))
+            CALL(FN_GUI_SET_VIS, void (*)(void *,uint32_t))(surface,1u);
+        c->parked=0u;
+    }
+    if (vg_err) sp_note_pause(c,6u,app_state,layout_mode,rf);
+    else if (is_loupe && !fixed) c->confirmed_xy=c->follow.shown;
     c->suppress_orig_box = (!vg_err && lv_ok) ? dev : 0u;
     uint32_t drawn = vg_err ? 8u : lv_ok ? 10u : 9u;
     if (drawn >= c->progress || c->progress == 11u) {
@@ -1028,22 +1086,6 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
         c->page_unknown = page_result < 0;
         c->draw_error = vg_err;
     }
-    if (!vg_err) {
-        c->status_flags |= 2u;
-        if (!c->draw_frames) {
-            c->draw_start = now;
-            c->source_changes = 0u;
-        }
-        uint32_t elapsed = now - c->draw_start;
-        if (elapsed >= 1000u) {
-            c->draw_rate = (c->draw_frames * 1000u + elapsed/2u) / elapsed;
-            c->source_rate = (c->source_changes * 1000u + elapsed/2u) / elapsed;
-            c->draw_start = now;
-            c->draw_frames = c->source_changes = 0u;
-        }
-        ++c->draw_frames;
-    }
-
     CALL(FN_MUTEX_REL, void (*)(void *))(mtx);
     CALL(FN_COMP_SUBMIT, void (*)(void *, uint32_t, uint32_t))(
         (void *)(uintptr_t)ft[FN_MENU_PROG], 1u << (target & 7u), dev);
@@ -1052,7 +1094,11 @@ static __attribute__((noinline)) uint64_t do_tick(const uint32_t *ft, uint8_t *s
 out_unlock:
     CALL(FN_MUTEX_REL, void (*)(void *))(mtx);
     c->suppress_orig_box = 0u;
-    if (c->progress == 7u) c->draw_error = (uint32_t)rc;
+    if (c->confirmed_xy && !fixed && is_loupe) c->resume=1u;
+    if (rc) {
+        c->draw_error=(uint32_t)rc;
+        sp_note_pause(c,6u,app_state,layout_mode,rf);
+    }
     return rc;
 }
 

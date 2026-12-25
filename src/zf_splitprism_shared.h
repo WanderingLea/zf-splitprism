@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "overlay_policy.h"
+#include "follow.h"
 
 /* Free zero-filled executable DRAM cave: 0x41282000..0x41287FFF (6 pages = 24 KiB verified 100% zero) */
 #define ZF_SP_CAVE_VA          UINT64_C(0x41282000)
@@ -78,7 +79,7 @@ enum {
 };
 
 #define ZF_SP_DEFOCUS_INVALID  INT32_C(0x7fffffff)
-#define ZF_SP_HIST_LEN         8u
+#include "split_filter.h"
 
 /* Control, atomic hook-latch, filter, and telemetry block at offset 0 of SHM (<= 512 bytes).
  * CRITICAL OFFSETS (used by naked ASM zf_sp_rect_hook):
@@ -109,64 +110,83 @@ typedef struct {
     uint32_t cfg_reset_filter;
     uint32_t cfg_display, cfg_peak, cfg_position;
     uint32_t cfg_cal_action, cfg_guard;
-    uint32_t latch_dev, source_h;
+    uint32_t latch_dev, last_pause;
     uint32_t sample_y, sample_dev, sample_canvas, sample_size, cal_status;
     uint32_t cal_canvas[2], cal_size[2], cal_y[2];
     SpBoxGate gate;
+    SpIdleView idle_view;
+    uint64_t active_view;
     uint32_t rings_ready, sample_miss, center_match;
-    uint32_t draw_start, draw_frames, draw_rate;
-    uint32_t probe[2][2], probe_dev[2], probe_ms, same_source[2];
-    uint32_t source_changes, source_rate, prev_buffer;
+    uint32_t probe[2][2], probe_ms;
+    uint8_t probe_dev[2], same_source[2];
 
     /* Persistent EL1 overlay & double-buffer dirty-rect state */
-    uint32_t overlay_active;
-    uint32_t orig_visible;
-    uint32_t orig_target_enabled;
-    uint32_t active_dev;
+    uint8_t overlay_active, orig_visible, orig_target_enabled, active_dev;
     uint32_t active_target;
-    SpTrail trail;
-    uint32_t trail_dev, trail_target;
-    uint32_t prev_hud_drawn;
+    uint64_t active_surface;
+    uint32_t history_mask, prev_pause, seen, ui_last, ui_prev, ui_pending, ui_since;
+    uint32_t yielded, parked, resume, confirmed_xy;
 
     /* Latched full-screen focus point (Q12 normalized 0..4096) */
     uint32_t latched_valid;
     uint32_t last_hook_seq;
     uint32_t latched_cx_q12;
     uint32_t latched_cy_q12;
-    int32_t  last_full_cx;
     int32_t  last_full_cy;
     int32_t  last_canvas_w;
     int32_t  last_canvas_h;
 
-    /* Anti-twitch optical filter & Schmitt-trigger focus lock state */
-    int32_t  def_hist[ZF_SP_HIST_LEN];
-    uint32_t hist_count;
-    uint32_t hist_pos;
-    int32_t  smooth_shift_q4;
-    int32_t  prev_med_shift_q4;
-    int32_t  dir_streak;
-    uint32_t have_smooth;
-    uint32_t rf_in_streak;
-    uint32_t rf_out_streak;
-    uint32_t lock_quiet_streak;
-    uint32_t focus_locked;
-    uint32_t smooth_blur;
-    uint32_t last_edge_energy;
-    uint32_t last_hf_sharp;
+    SpSplit split;
+    SpFollow follow;
+    SpZoomGate zoom;
+    uint32_t green_last, green_point;
 
     /* Live telemetry summary */
-    uint32_t view_id;
-    uint32_t layout_mode;
-    uint32_t focus_mode;
-    uint32_t dev;
-    uint32_t rf_state;
-    uint32_t vp_w;
-    uint32_t vp_h;
-    uint32_t status_flags;
     /* Furthest stage since last configuration change. Menu entry must
        not replace the last shooting result with its own hidden state. */
     uint32_t progress, page_unknown, draw_error, diag_dev;
 } ZfSplitCtrl;
+
+#define ZF_SP_HISTORY_OFF (ZF_SP_SHM_HUD_OFF + ZF_SP_HUD_BYTES)
+_Static_assert(ZF_SP_HISTORY_OFF%8u==0 && ZF_SP_HISTORY_OFF+3u*sizeof(SpHistory)<=ZF_SP_SHM_TOTAL_BYTES, "history overflow");
+
+/* A temporary pause is not an OK press. Keep the measured rectangle and
+ * relative grid anchor together, including across a menu round trip. */
+static inline void sp_pause_follow(ZfSplitCtrl *c, uint32_t dev) {
+    c->green_point=0u;
+    c->split.point=UINT32_MAX;
+    c->follow.pending=0u;
+    if (c->cfg_mode==ZF_SP_MODE_OFF) {
+        c->resume=c->confirmed_xy=0u;
+        c->follow.shown=c->follow.poll=c->follow.box=c->follow.rebased=0u;
+        c->latched_valid=0u;
+    }
+    if (dev && dev!=c->latch_dev) {
+        /* Raw canvas dimensions belong to the previous display. Keep the
+           normalized selection until the next measurement on this one. */
+        if (c->confirmed_xy && !c->cfg_position) c->resume=1u;
+        c->latch_dev=dev;
+    }
+}
+
+static inline void sp_note_pause(ZfSplitCtrl *c, uint32_t reason, uint32_t app,
+                                 uint32_t layout, uint32_t rf) {
+    uint32_t v=(reason<<24) | ((app&255u)<<16) | ((layout&255u)<<8) | (rf>254u ? 255u : rf);
+    if (v!=c->last_pause) {
+        c->prev_pause=c->last_pause;
+        c->last_pause=v;
+    }
+}
+
+static inline void sp_note_ui(ZfSplitCtrl *c, uint32_t state, uint32_t now) {
+    if (c->ui_pending!=state) {
+        c->ui_pending=state;
+        c->ui_since=now;
+    } else if (c->ui_last!=state && now-c->ui_since>=250u) {
+        c->ui_prev=c->ui_last;
+        c->ui_last=state;
+    }
+}
 
 _Static_assert(sizeof(ZfSplitCtrl) <= ZF_SP_SHM_LV_OFF, "ZfSplitCtrl exceeds 512 bytes");
 _Static_assert(ZF_SP_SHM_HUD_OFF + ZF_SP_HUD_BYTES <= ZF_SP_SHM_TOTAL_BYTES, "SHM buffer overflow");

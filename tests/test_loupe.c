@@ -29,8 +29,8 @@ int main(void) {
     int changed=0;
     for(int step=32;step<=704;step+=32)
     for(int x=0;x<=160;x+=80) for(int v=0;v<=128;v+=64) {
-        sp_render_k2_loupe(plain,y,uv,x,v,step,0,0);
-        sp_render_k2_loupe(peak,y,uv,x,v,step,0,2);
+        sp_render_k2_loupe(plain,y,uv,x,v,step,0,0,0);
+        sp_render_k2_loupe(peak,y,uv,x,v,step,0,2,0);
         for(int k=0;k<25600;k++) if(plain[k]!=peak[k]){
             int dx=2*(k%160)-159,dy=2*(k/160)-159;
             assert(dx*dx+dy*dy<6400);
@@ -39,10 +39,22 @@ int main(void) {
     }
     assert(changed>0);
     for(int step=32;step<=400;step+=32) {
-        sp_render_k2_loupe(plain,y,uv,80,64,step,0,1);
-        sp_render_k2_loupe(peak,y,uv,80,64,step,1,1);
+        sp_render_k2_loupe(plain,y,uv,80,64,step,0,1,0);
+        sp_render_k2_loupe(peak,y,uv,80,64,step,1,1,0);
         assert(!memcmp(plain,peak,sizeof peak));
     }
+    sp_render_k2_loupe(plain,y,uv,80,64,128,0,2,0);
+    sp_render_k2_loupe(peak,y,uv,80,64,128,1,2,1);
+    unsigned greens=0;
+    for(int i=0;i<25600;i++) if(plain[i]!=peak[i]){
+        int x=2*(i%160)-159, v=2*(i/160)-159;
+        assert(x*x+v*v>6400 && x*x+v*v<7744);
+        if (((peak[i]>>8)&255u)>200u) greens++;
+    }
+    assert(greens>100);
+    sp_render_k2_loupe(peak,y,uv,80,64,128,1,2,0);
+    assert(!memcmp(plain,peak,sizeof peak));
+    puts("PASS: green only on inner rim, peak pixels unchanged, no cached green residue");
     printf("PASS: cached rims match fresh render, control size %zu\n",sizeof(ZfSplitCtrl));
     /* Poison every row omitted by the windowed copier. Results must be
        identical to a full transfer for all zoom factors and border cases. */
@@ -57,17 +69,17 @@ int main(void) {
         memset(yy,0x55,sizeof yy); memset(uu,0xaa,sizeof uu);
         memcpy(yy+lo*160,y+lo*160,(hi-lo)*160);
         memcpy(uu+lo*80,uv+lo*80,(hi-lo)*80);
-        sp_render_k2_loupe(plain,y,uv,80,cy,step,0,2);
-        sp_render_k2_loupe(peak,yy,uu,80,cy,step,1,2);
+        sp_render_k2_loupe(plain,y,uv,80,cy,step,0,2,0);
+        sp_render_k2_loupe(peak,yy,uu,80,cy,step,1,2,0);
         assert(!memcmp(plain,peak,sizeof peak));
     }
     puts("PASS: 576 partial transfers match the full NV12 render");
     memset(uv,128,sizeof uv);
     memset(y,100,sizeof y);
-    sp_render_k2_loupe(plain,y,uv,80,64,128,0,0);
-    sp_render_k2_loupe(peak,y,uv,80,64,128,0,1);
+    sp_render_k2_loupe(plain,y,uv,80,64,128,0,0,0);
+    sp_render_k2_loupe(peak,y,uv,80,64,128,0,1,0);
     assert(!memcmp(plain,peak,sizeof peak));
-    sp_render_k2_loupe(plain,NULL,NULL,80,64,128,0,2);
+    sp_render_k2_loupe(plain,NULL,NULL,80,64,128,0,2,0);
     assert(plain[80*160+80]==0);
     int rim=0;
     for(int k=0;k<25600;k++) if(plain[k]) rim++;

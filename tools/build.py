@@ -1,4 +1,4 @@
-"""Build script for zf-splitprism.wlm v7.4 (Nikon Zf C 3.01, Fenestra ABI 1).
+"""Build script for zf-splitprism.wlm v7.8 (Nikon Zf C 3.01, Fenestra ABI 1).
 
 1. Compiles src/stub_render.c into a flat, zero-relocation position-independent AArch64 binary
    via WSL clang + ld.lld, verifies entry at offset 0 and size <= 24 KiB, extracts symbol offsets
@@ -92,7 +92,7 @@ def build_stub() -> bytes:
     ld_w = win_to_wsl(stub_ld)
 
     run_wsl(
-        f"clang --target=aarch64-none-elf -std=c11 -O2 -mcmodel=tiny -fomit-frame-pointer -Wall -Wextra -Werror "
+        f"clang --target=aarch64-none-elf -std=c11 -Oz -mcmodel=tiny -fomit-frame-pointer -Wall -Wextra -Werror "
         f"-ffreestanding -fno-builtin -mgeneral-regs-only -mstrict-align "
         f"-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables "
         f"-fpie -ffunction-sections -fdata-sections -I '{inc_w}' -c '{src_w}' -o '{obj_w}' && "

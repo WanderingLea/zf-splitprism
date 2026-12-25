@@ -52,12 +52,10 @@ static inline uint32_t sp_blend_over(uint32_t dst, uint32_t sr, uint32_t sg, uin
     return sp_rgba(r > 255u ? 255u : r, g > 255u ? 255u : g, b > 255u ? 255u : b, out_a);
 }
 
-/* Pure optical image sharpness analyzer on LiveView NV12 luma plane */
-static __attribute__((noinline)) void sp_analyze_lv_sharpness(
-    const uint8_t *lv_y, int32_t lv_cx, int32_t lv_cy,
-    uint32_t *out_edge_energy, uint32_t *out_hf_sharp)
+/* Reject low-contrast samples without deriving split direction from texture. */
+static __attribute__((noinline)) uint32_t sp_edge_energy(
+    const uint8_t *lv_y, int32_t lv_cx, int32_t lv_cy)
 {
-    if (!lv_y) { *out_edge_energy = 0u; *out_hf_sharp = 0u; return; }
     int32_t x0 = lv_cx - 28;
     int32_t y0 = lv_cy - 28;
     if (x0 < 3) x0 = 3;
@@ -65,25 +63,20 @@ static __attribute__((noinline)) void sp_analyze_lv_sharpness(
     if (x0 > (int32_t)ZF_SP_LV_CROP_W - 60) x0 = (int32_t)ZF_SP_LV_CROP_W - 60;
     if (y0 > (int32_t)ZF_SP_LV_CROP_H - 60) y0 = (int32_t)ZF_SP_LV_CROP_H - 60;
 
-    uint32_t hf_sum = 0u, lf_sum = 0u, samples = 0u;
+    uint32_t lf_sum = 0u, samples = 0u;
     for (int32_t dy = 0; dy < 56; dy += 2) {
         const uint8_t *row   = lv_y + (uint32_t)(y0 + dy) * ZF_SP_LV_CROP_W;
-        const uint8_t *rowp1 = lv_y + (uint32_t)(y0 + dy + 1) * ZF_SP_LV_CROP_W;
         const uint8_t *rowm2 = lv_y + (uint32_t)(y0 + dy - 2) * ZF_SP_LV_CROP_W;
         const uint8_t *rowp2 = lv_y + (uint32_t)(y0 + dy + 2) * ZF_SP_LV_CROP_W;
         for (int32_t dx = 0; dx < 56; dx += 2) {
             int32_t x = x0 + dx;
-            int32_t c = (int32_t)row[x];
-            uint32_t hf = (uint32_t)(sp_iabs((int32_t)row[x + 1] - c) + sp_iabs((int32_t)rowp1[x] - c));
             uint32_t lf = (uint32_t)(sp_iabs((int32_t)row[x + 2] - (int32_t)row[x - 2]) +
                                      sp_iabs((int32_t)rowp2[x] - (int32_t)rowm2[x]));
-            hf_sum += hf; lf_sum += lf; ++samples;
+            lf_sum += lf; ++samples;
         }
     }
     uint32_t energy = samples ? (lf_sum / samples) : 0u;
-    *out_edge_energy = energy > 255u ? 255u : energy;
-    uint32_t sharp = (lf_sum > 256u) ? ((hf_sum * 280u) / (lf_sum + 1u)) : 0u;
-    *out_hf_sharp = sharp > 255u ? 255u : sharp;
+    return energy > 255u ? 255u : energy;
 }
 
 /* 2D bilinear subpixel sample from NV12 crop (Q4 x & y -> crisp, stair-step-free optical zoom!) */
@@ -119,7 +112,7 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
     uint32_t *rgba,
     const uint8_t *lv_y, const uint8_t *lv_uv,
     int32_t lv_cx, int32_t lv_cy,
-    int32_t step_q8, uint32_t reuse_rings, uint32_t peak)
+    int32_t step_q8, uint32_t reuse_rings, uint32_t peak, uint32_t green)
 {
     const int32_t W = (int32_t)ZF_SP_RETICLE_W;
     const int32_t H = (int32_t)ZF_SP_RETICLE_H;
@@ -206,6 +199,11 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
                 if (d < 15) {
                     uint32_t a_rim = (uint32_t)(15 - d) * 14u;
                     px = sp_blend_over(px, 12u, 14u, 18u, a_rim > 195u ? 195u : a_rim);
+                }
+                /* The inner rim is regenerated even with cached outer rings. */
+                if (green && d<19) {
+                    uint32_t alpha=(uint32_t)(19-d)*22u;
+                    px=sp_blend_over(px,42u,244u,96u,alpha>245u ? 245u : alpha);
                 }
                 row[x] = px;
                 continue;

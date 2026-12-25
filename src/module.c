@@ -1,4 +1,4 @@
-/* zf-splitprism.wlm v7.4 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
+/* zf-splitprism.wlm v7.8 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
  * Target: Nikon Zf (C 3.01, Fenestra ABI 1).
  */
 #include "fenestra_sdk.h"
@@ -97,6 +97,7 @@ enum {
 
 static FxSdkClient client;
 static uint32_t stage, stopping, stop_start, preflight_err, ui_caps, ui_done;
+static uint32_t resume_ui;
 static uint32_t sub_idx, upload_off, probe_page;
 
 static uint64_t trans_handle, mach_handle, mem_handle;
@@ -213,6 +214,20 @@ static __attribute__((noinline)) void format_status(char *out, uint32_t cap) {
     if (cfg_failed) { append_str(out,p,cap,"Config failed"); return; }
     if (tick_failed) { append_str(out,p,cap,"Tick failed"); return; }
     if (read_failed) { append_str(out,p,cap,"Read failed"); return; }
+    if (ctrl_snap.last_pause) {
+        uint32_t v=ctrl_snap.last_pause;
+        p=append_str(out,p,cap,"Last P");
+        p=append_i32(out,p,cap,(int32_t)(v>>24));
+        p=append_str(out,p,cap," A");
+        p=append_i32(out,p,cap,(int32_t)((v>>16)&255u));
+        p=append_str(out,p,cap," L");
+        p=append_i32(out,p,cap,(int32_t)((v>>8)&255u));
+        p=append_str(out,p,cap," F");
+        p=append_i32(out,p,cap,(int32_t)(v&255u));
+        p=append_str(out,p,cap," Prev");
+        append_i32(out,p,cap,(int32_t)(ctrl_snap.prev_pause>>24));
+        return;
+    }
     const char *reason;
     switch (ctrl_snap.progress) {
     case 1: reason = "No shooting view"; break;
@@ -251,7 +266,7 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.kind = FX_UI_PAGE;
         if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
         copy_str(c.label, sizeof(c.label), "Split prism");
-        copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.4");
+        copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.8");
     } else if (st == ST_UI_MODE) {
         c.id = UI_MODE_ID;
         c.parent = UI_PAGE_ID;
@@ -339,18 +354,39 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.id = z ? UI_ZOOM_PROBE_ID : UI_LV_ID;
         c.parent = UI_PAGE_ID;
         c.kind = FX_UI_ACTION;
-        copy_str(c.label, sizeof(c.label), z ? "Layout 9" : "Normal LV");
-        if (!ctrl_snap.probe_dev[z]) copy_str(c.text,sizeof(c.text),"No data");
-        else {
-            uint32_t n = append_str(c.text,0u,sizeof(c.text),ctrl_snap.probe_dev[z] == 4u ?
-                                    "EVF " : ctrl_snap.probe_dev[z] == 1u ? "LCD " : "HDMI ");
-            for (uint32_t i=0; i<2u; ++i) {
-                uint32_t wh = ctrl_snap.probe[z][i];
-                if (i) n = append_str(c.text,n,sizeof(c.text),ctrl_snap.same_source[z] ? "=" : "/");
-                if (!wh) { n = append_str(c.text,n,sizeof(c.text),"-"); continue; }
-                n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh & 0xffffu));
-                n = append_str(c.text,n,sizeof(c.text),"x");
-                n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh >> 16));
+        if (mode==ZF_SP_MODE_MF_LOUPE_DBG) {
+            copy_str(c.label,sizeof(c.label),z ? "HUD previous" : "HUD latest");
+            uint32_t v=z ? ctrl_snap.ui_prev : ctrl_snap.ui_last;
+            uint32_t n=append_str(c.text,0u,sizeof(c.text),!v ? "-" :
+                                  ((v>>24)&7u)==4u ? "EVF" : ((v>>24)&7u)==1u ? "LCD" : "HDMI");
+            if (v) {
+                n=append_str(c.text,n,sizeof(c.text)," A");
+                n=append_i32(c.text,n,sizeof(c.text),(v>>16)&255u);
+                n=append_str(c.text,n,sizeof(c.text),"L");
+                n=append_i32(c.text,n,sizeof(c.text),(v>>11)&31u);
+                n=append_str(c.text,n,sizeof(c.text)," N");
+                n=append_i32(c.text,n,sizeof(c.text),(int32_t)(v>>27));
+                n=append_str(c.text,n,sizeof(c.text),v&1024u ? " V" : " !V");
+                n=append_i32(c.text,n,sizeof(c.text),v&31u);
+                n=append_str(c.text,n,sizeof(c.text),"T");
+                n=append_i32(c.text,n,sizeof(c.text),(v>>5)&31u);
+            }
+            n=append_str(c.text,n,sizeof(c.text)," S");
+            append_i32(c.text,n,sizeof(c.text),(int32_t)ctrl_snap.seen);
+        } else {
+            copy_str(c.label, sizeof(c.label), z ? "Native zoom" : "Normal LV");
+            if (!ctrl_snap.probe_dev[z]) copy_str(c.text,sizeof(c.text),"No data");
+            else {
+                uint32_t n = append_str(c.text,0u,sizeof(c.text),ctrl_snap.probe_dev[z] == 4u ?
+                                        "EVF " : ctrl_snap.probe_dev[z] == 1u ? "LCD " : "HDMI ");
+                for (uint32_t i=0; i<2u; ++i) {
+                    uint32_t wh = ctrl_snap.probe[z][i];
+                    if (i) n = append_str(c.text,n,sizeof(c.text),ctrl_snap.same_source[z] ? "=" : "/");
+                    if (!wh) { n = append_str(c.text,n,sizeof(c.text),"-"); continue; }
+                    n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh & 0xffffu));
+                    n = append_str(c.text,n,sizeof(c.text),"x");
+                    n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh >> 16));
+                }
             }
         }
     } else {
@@ -358,8 +394,8 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.parent = UI_PAGE_ID;
         c.kind = FX_UI_ACTION;
         static const char labels[][22] = {
-            "Status 7.4 Defaults", "Status 7.4 Loaded", "Status 7.4 Saving",
-            "Status 7.4 Saved", "Status 7.4 Card error", "Status 7.4 Recovered"
+            "Status 7.8 Defaults", "Status 7.8 Loaded", "Status 7.8 Saving",
+            "Status 7.8 Saved", "Status 7.8 Card error", "Status 7.8 Recovered"
         };
         copy_str(c.label, sizeof(c.label), labels[prefs.state<=PS_RECOVERED ? prefs.state : PS_ERROR]);
         format_status(c.text, sizeof(c.text));
@@ -399,7 +435,18 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (taken != FX_OK) { stage = ST_DISABLED; return 0; }
         /* fx_sdk_take consumed this reply. Fall through to the submission
            switch on the next invocation to retry the same operation. */
-        if (reply.result == FX_BUSY) return 0;
+        if (reply.result == FX_BUSY) {
+            /* An unready menu service must not block live view. */
+            if (stage == ST_EVENTS) {
+                next_events_ms = now + EVENTS_PERIOD_MS;
+                stage = ST_IDLE;
+            } else if (stage >= ST_UI_QUERY && stage <= ST_UI_STATUS &&
+                       !preflight_err && stub_fn_handle && !cfg_dirty && !stopping) {
+                resume_ui = stage;
+                stage = ST_CALL_TICK;
+            }
+            return 0;
+        }
         const int ok = (reply.result == FX_OK);
 
         switch (stage) {
@@ -515,7 +562,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         case ST_SYNC_RECT_HOOK:
             if (!ok) fail_preflight();
             else if (api->capabilities & FX_SDK_FILES) { prefs.op=P_BIND; stage=ST_PREF_IO; }
-            else { prefs.state=PS_ERROR; stage=ST_UI_QUERY; }
+            else { prefs.state=PS_ERROR; stage=ST_IDLE; }
             break;
         case ST_PREF_IO:
             pref_reply(&prefs,ok,reply.result==FX_EMPTY || (uint32_t)reply.value[3]==0x80000010u,
@@ -530,7 +577,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
                     mode=prefs.last[5]; loupe_zoom=prefs.last[6]; sensitivity=prefs.last[7];
                     display=prefs.last[8]; peak=prefs.last[9]; position=prefs.last[10]; guard=prefs.last[11];
                 }
-                stage=ST_UI_QUERY;
+                stage=ST_IDLE; /* Apply loaded preferences before menu setup. */
             } else stage=ST_SYNC_STATUS;
             break;
 
@@ -565,6 +612,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
                 for (uint32_t i = 0u; i < sizeof(ev); ++i) ((uint8_t *)&ev)[i] = reply.data[i];
                 if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < ZF_SP_MODE_COUNT && !preflight_err) {
                     mode = ev.value;
+                    cfg_reset = 1u;
                     cfg_dirty = 1u;
                     status_dirty = 1u;
                     next_tick_ms = 0u;
@@ -618,11 +666,12 @@ int fenestra_module_entry(const FxModuleServices *base) {
         case ST_CALL_TICK:
             tick_failed = !ok;
             next_tick_ms = (mode == ZF_SP_MODE_OFF) ? (now + IDLE_PERIOD_MS) : now;
-            stage = status_dirty ? ST_READ_STATUS : ST_IDLE;
+            if (resume_ui) { stage = resume_ui; resume_ui = 0u; }
+            else stage = status_dirty && ui_done ? ST_READ_STATUS : ST_IDLE;
             break;
         case ST_READ_STATUS:
             read_failed = !ok;
-            stage = mode == ZF_SP_MODE_MF_LOUPE_DBG ? ST_SYNC_LV : ST_SYNC_STATUS;
+            stage = (mode==ZF_SP_MODE_MF_LOUPE_DBG || mode==ZF_SP_MODE_MF_LOUPE) ? ST_SYNC_LV : ST_SYNC_STATUS;
             break;
         case ST_SYNC_LV: stage = ST_SYNC_ZOOM_PROBE; break;
         case ST_SYNC_ZOOM_PROBE: stage = ST_SYNC_STATUS;
@@ -666,6 +715,9 @@ int fenestra_module_entry(const FxModuleServices *base) {
             cfg_buf[4] = display; cfg_buf[5] = peak; cfg_buf[6] = position;
             cfg_buf[7] = cal_action; cfg_buf[8] = guard;
             stage = ST_WRITE_CFG;
+        } else if (!ui_done) {
+            if (!preflight_err && cfg_dirty && cfg_attempts && cfg_attempts<=3u) return 0;
+            stage = ST_UI_QUERY;
         } else if (save_at && now>=save_at && !stopping) {
             save_at=0u;
             if (!prefs.files || prefs.next>=65536u) { prefs.state=PS_ERROR; stage=ST_SYNC_STATUS; }
