@@ -21,6 +21,9 @@ Set the camera to **MF** and choose **Split prism → MF Loupe Zoom**. Start wit
 
 1. The loupe may occasionally flicker or disappear.
 2. Image quality in the loupe is still well below Nikon’s built-in live-view zoom. Use native zoom to check fine detail.
+3. The loupe can obscure Nikon's native UI. In the EVF, it may cover the prompt to extend the lens before taking photos. When moved over other on-screen elements, it can also obscure the focus distance indicator, electronic level (virtual horizon) and other UI elements.
+
+   <img width="720" alt="Focus loupe obscuring the lens extension prompt in the EVF" src="docs/images/loupe-ui-occlusion.jpg" />
 
 ## Tested setup
 
