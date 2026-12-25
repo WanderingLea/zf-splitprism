@@ -2,39 +2,72 @@
 #define SP_OVERLAY_POLICY_H
 #include <stdint.h>
 
-/* The HUD may temporarily return to its regular layout while the
- * magnified view is still running. Wait for both indicators to clear. */
+/* Only a measured nonzero -> zero transition grants one reacquisition.
+ * Keep the diagnostic counters across menus. */
 typedef struct {
-    uint32_t phase, normal_since, pending;
-    uint32_t saw_nav;
+    uint32_t phase, normal_since, pending, return_dev, result;
+    uint32_t yield_at, early, live, starts, ends, previous, last_frame, valid_frame;
 } SpZoomGate;
 
-/* Rangefinder loss is common when panning. It is never a UI signal. */
-static inline int sp_native_zoom(uint32_t app, uint32_t layout) {
-    return app==17u || layout==9u;
-}
+enum {
+    SP_Z_ENTER=1, SP_Z_SETTLE, SP_Z_BOX, SP_Z_SAMPLE, SP_Z_BINDING,
+    SP_Z_UNKNOWN, SP_Z_DRAW, SP_Z_BACK, SP_Z_REOPEN
+};
 
-static inline int sp_zoom_hold(SpZoomGate *z, int zoom, int normal,
-                               uint32_t now, int nav, int nav_known) {
-    if (zoom || nav) {
-        if (nav) z->saw_nav=1u;
-        z->phase=1u;
-    } else if (z->phase) {
-        if (!normal || (z->saw_nav && !nav_known)) z->phase=1u;
+static inline int sp_zoom_hold(SpZoomGate *z,int live,int normal,uint32_t now) {
+    z->live=live<0 ? 2u : (uint32_t)live;
+    if (live<0) {
+        if (z->phase) z->phase=1u;
+        return 1;
+    }
+    if (live && !z->previous) ++z->starts;
+    if (!live && z->previous) ++z->ends;
+    z->previous=(uint32_t)live;
+    if (live) z->phase=1u;
+    else if (z->phase) {
+        if (!normal) z->phase=1u;
         else if (z->phase==1u) {
             z->phase=2u;
             z->normal_since=now;
-        } else if (now-z->normal_since>=160u) z->phase=z->saw_nav=0u;
+        } else if (now-z->normal_since>=160u) z->phase=0u;
     }
     return z->phase!=0u;
 }
 
-/* Bits 0/1 are visibility and target enable. Only acquire missing bits
- * once. A subsequent loss is a camera UI decision, including in A0/L0. */
+/* Bits 0/1 are visibility and target enable. Yield on loss. Only the
+ * separately qualified target-only case may resume on a live MF page. */
 enum { SP_VISIBLE=1, SP_ENABLED=2, SP_BOTH=3, SP_YIELD=4 };
 static inline unsigned sp_plane_action(int owned, unsigned flags) {
     if (owned && flags!=SP_BOTH) return SP_YIELD;
     return SP_BOTH & ~flags;
+}
+
+/* Normal MF can lose the target while the surface is still visible.
+ * Require fresh capture buffers after the loss. Never infer intent from
+ * a focus paint or a HUD change. The token is only compared, never read. */
+typedef struct {
+    uint32_t token, since, attempt, healthy_since;
+    uint8_t samples, losses, repairs, contact;
+} SpTargetRecovery;
+
+static inline int sp_target_ready(SpTargetRecovery *r, uint32_t token, uint32_t now) {
+    if (!r->samples) {
+        r->since=now;
+        r->token=token;
+        r->samples=1u;
+        return 0;
+    }
+    if (token==r->token) return 0;
+    r->token=token;
+    if (r->samples<4u) ++r->samples;
+    /* Only after the live page, owner and target were revalidated.
+       Require two buffer changes at rest and three during a press. */
+    unsigned delay=r->contact==0u ? 32u : r->contact==1u ? 80u : 120u;
+    if (r->samples<(r->contact==0u ? 3u : 4u) || now-r->since<delay ||
+        (r->attempt && now-r->attempt<1000u)) return 0;
+    r->attempt=now ? now : 1u;
+    r->samples=0u;
+    return 1;
 }
 
 /* Don't re-enable on a single AF paint from half-press. During a short

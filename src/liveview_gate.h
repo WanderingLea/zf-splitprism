@@ -1,10 +1,24 @@
-/* Zf C3.01 page stack. The global holds a pointer, NOT the vector itself.
- * No drawing, clearing or surface takeover without a verified live page. */
-/* C 3.01 photo/movie navigator. 0x4041ec6c checks HUD flags 4 and 5
- * (0x404160e8, 0x40416100) and the two display-state words at +40/+44
- * before the inset at 0x4041f060. 0x4039ca48 refreshes a GUI scratch
- * copy via 0x40ef0a94. Read the original pair, never call the updater.
- * An invalid snapshot must not assert zoom or release an existing hold. */
+/* Z f C 3.01. 40f480d4 compares the capture state (+1cc) with this
+ * persistent word, sets StartLvZoom (bit 21) or EndLvZoom (bit 22)
+ * and stores the new state at 03ccbb60+5c. Read only, never consume
+ * or emit the event. A missing read is not an EndLvZoom. */
+#define SP_LV_ZOOM_LATCH UINT64_C(0x0a03ccbbbc)
+static inline int sp_lv_zoom(void) {
+    uint32_t value;
+    if (!safe_copy_dram(SP_LV_ZOOM_LATCH,&value,4u) || value==UINT32_MAX) return -1;
+    return value!=0u;
+}
+
+/* C 3.01 input decoder 403ef0e8..403ef14c, getter 403f0d30.
+ * The rear counter maps both 1 and 2 to "pressed" at 40432638.
+ * Only code 1 is observed in the on-body half-press trace. */
+static inline uint8_t sp_release_contact(void) {
+    uint32_t v;
+    return safe_copy_dram(UINT64_C(0x0a034071a8),&v,4u) && v<=2u ? (uint8_t)v : 3u;
+}
+
+/* Navigator fields are telemetry only. The first word mirrors capture
+ * +1cc, the second word and HUD flags can outlive the zoom transition. */
 #define SP_NAV_FLAGS UINT64_C(0x0a0341cf10)
 #define SP_NAV_WORDS UINT64_C(0x0a03cc0c94)
 #define SP_NAV_UNKNOWN 16u

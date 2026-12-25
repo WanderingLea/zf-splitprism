@@ -6,7 +6,7 @@
 #define ADDR_PAGE_STACK_VEC 16
 #define ADDR_APPLV_STATE 2
 #define SHOOTING_VIEW_ID 3
-static uint32_t layout, app, navpair[2];
+static uint32_t layout, app, navpair[2], latch;
 static uint8_t flags[2];
 static int unknown, popup, child, wrong_page, invalid_size;
 static int safe_copy_dram(uint64_t a,void *dst,uint32_t n) {
@@ -15,6 +15,7 @@ static int safe_copy_dram(uint64_t a,void *dst,uint32_t n) {
     else if (unknown) return 0;
     else if (a==0x0a0341cf10ull && n==2) {memcpy(dst,flags,n);return 1;}
     else if (a==0x0a03cc0c94ull && n==8) {memcpy(dst,navpair,n);return 1;}
+    else if (a==0x0a03ccbbbcull && n==4) v=latch;
     else if (a==2) v=app;
     else if (a==16 && n==8) v=32;
     else if (a==32 && n==24) {
@@ -119,7 +120,7 @@ int main(void){
     c.follow.cell=55;
     c.follow.anchor=54;
     for (unsigned t=0;t<5000;t+=5) {
-        assert(!sp_native_zoom(0,0) && !sp_native_zoom(5,0) && !sp_native_zoom(6,0));
+        assert(sp_lv_zoom()==0);
         sp_pause_follow(&c,t%10 ? 4 : 0);
         assert(c.latched_valid && c.follow.box==123 && c.follow.shown==456);
         assert(c.follow.cell==55 && c.follow.anchor==54);
@@ -128,7 +129,7 @@ int main(void){
     assert(c.latched_valid && c.resume && c.follow.shown==456);
     c.cfg_mode=0; sp_pause_follow(&c,0);
     assert(!c.latched_valid && !c.follow.box && !c.follow.shown && !c.resume);
-    assert(sp_native_zoom(17,0) && sp_native_zoom(0,9) && sp_native_zoom(5,9));
+    latch=2;assert(sp_lv_zoom()==1);latch=0;
     for (unsigned flags=0;flags<4;flags++) {
         assert(sp_plane_action(0,flags)==(3u^flags));
         assert(sp_plane_action(1,flags)==(flags==3u ? 0u : SP_YIELD));
@@ -160,31 +161,20 @@ int main(void){
     unknown=1;
     assert(sp_nav_bits()==SP_NAV_UNKNOWN && !sp_nav_active(sp_nav_bits()));
     unknown=0;
-    SpZoomGate pulse={0};
-    assert(sp_zoom_hold(&pulse,0,1,0,1,1));
-    assert(sp_zoom_hold(&pulse,0,1,5000,1,1));
-    assert(sp_zoom_hold(&pulse,0,1,5010,0,0));
-    assert(sp_zoom_hold(&pulse,0,1,6010,0,0));
-    assert(sp_zoom_hold(&pulse,0,1,6020,0,1));
-    assert(!sp_zoom_hold(&pulse,0,1,6180,0,1));
-    puts("PASS: Follow persistence, native HUD yield, zoom pulse, EVF/LCD history, pause diagnostics");
     SpZoomGate zoom={0};
-    layout=0; app=17;
-    assert(sp_live_page(3,1,&out)==SP_PAGE_LIVE);
-    for (unsigned i=0;i<100;i++) {
-        layout=i==2 ? 9 : 0;
-        assert(sp_zoom_hold(&zoom,layout==9 || sp_applv_state()==17,1,i*20,0,0));
-    }
-    app=0;
-    assert(sp_zoom_hold(&zoom,0,1,2000,0,0));
-    assert(sp_zoom_hold(&zoom,0,1,2100,0,0));
-    assert(sp_zoom_hold(&zoom,1,0,2120,0,0));
-    unknown=1;
-    assert(sp_applv_state()==UINT32_MAX);
-    assert(sp_zoom_hold(&zoom,0,0,3000,0,0));
+    unknown=1;assert(sp_lv_zoom()==-1 && sp_applv_state()==UINT32_MAX);
     unknown=0;
-    assert(sp_zoom_hold(&zoom,0,1,3020,0,0));
-    assert(!sp_zoom_hold(&zoom,0,1,3180,0,0));
+    for (unsigned i=0;i<100;i++) assert(sp_zoom_hold(&zoom,1,1,i*20));
+    assert(sp_zoom_hold(&zoom,0,1,2000));
+    assert(sp_zoom_hold(&zoom,0,1,2100));
+    assert(sp_zoom_hold(&zoom,1,0,2120));
+    assert(sp_zoom_hold(&zoom,-1,1,3000));
+    assert(zoom.starts==2 && zoom.ends==1);
+    assert(sp_zoom_hold(&zoom,0,0,3010));
+    assert(sp_zoom_hold(&zoom,0,1,3020));
+    assert(!sp_zoom_hold(&zoom,0,1,3180));
+    assert(zoom.starts==2 && zoom.ends==2);
+    puts("PASS: direct LV zoom latch, counters, unreadable state and delayed page");
     SpIdleView v={0};
     for (unsigned i=0;i<=2000;i+=50) assert(!sp_idle_live(&v,1,42,i));
     for (unsigned i=0;i<=1200;i+=50)

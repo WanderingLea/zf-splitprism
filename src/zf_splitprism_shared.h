@@ -125,7 +125,9 @@ typedef struct {
     uint32_t active_target;
     uint64_t active_surface;
     uint32_t history_mask, prev_pause, seen, ui_last, ui_prev, ui_pending, ui_since;
-    uint32_t yielded, parked, resume, confirmed_xy;
+    uint8_t yielded, parked, resume, reserved_handoff;
+    uint64_t playback_surface; /* identity only, never dereferenced */
+    uint32_t confirmed_xy;
 
     /* Latched full-screen focus point (Q12 normalized 0..4096) */
     uint32_t latched_valid;
@@ -145,10 +147,25 @@ typedef struct {
     /* Furthest stage since last configuration change. Menu entry must
        not replace the last shooting result with its own hidden state. */
     uint32_t progress, page_unknown, draw_error, diag_dev;
+    SpTargetRecovery recovery;
 } ZfSplitCtrl;
 
 #define ZF_SP_HISTORY_OFF (ZF_SP_SHM_HUD_OFF + ZF_SP_HUD_BYTES)
 _Static_assert(ZF_SP_HISTORY_OFF%8u==0 && ZF_SP_HISTORY_OFF+3u*sizeof(SpHistory)<=ZF_SP_SHM_TOTAL_BYTES, "history overflow");
+
+/* No pixels or pointers on disk. One private worker, one request in
+ * flight. The controller copies the batch before reusing any slot. */
+#define SP_TRACE_BATCH 6u
+#define SP_TRACE_OFF (ZF_SP_SHM_TOTAL_BYTES-1024u)
+typedef struct {
+    uint32_t scene, state, focus, rf, decision, boxes, grid, xy, sample, binding;
+    uint32_t best, last_pause, zoom, transitions, hook_seq, canvas, confirmed;
+    uint32_t overlay, recover, masks, detail;
+} SpFrame;
+_Static_assert(sizeof(SpFrame)==84 && SP_TRACE_OFF+SP_TRACE_BATCH*sizeof(SpFrame)<=ZF_SP_SHM_TOTAL_BYTES &&
+               ZF_SP_HISTORY_OFF+3u*sizeof(SpHistory)<=SP_TRACE_OFF,"trace overlap");
+enum { TR_WAIT=1, TR_HIDE, TR_HOLD, TR_SAMPLE, TR_MISS, TR_SWITCH, TR_LOCK,
+       TR_REMAP, TR_MISSING, TR_YIELD, TR_REPAIR, TR_DRAW, TR_SUBMIT, TR_VG_FAIL, TR_HALF_HIDE };
 
 /* A temporary pause is not an OK press. Keep the measured rectangle and
  * relative grid anchor together, including across a menu round trip. */

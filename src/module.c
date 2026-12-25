@@ -1,4 +1,4 @@
-/* zf-splitprism.wlm v7.8 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
+/* zf-splitprism.wlm v7.17 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
  * Target: Nikon Zf (C 3.01, Fenestra ABI 1).
  */
 #include "fenestra_sdk.h"
@@ -42,7 +42,8 @@ enum {
     UI_MODE_ID = 2u,
     UI_ZOOM_ID = 3u,
     UI_SENS_ID = 4u,
-    UI_STATUS_ID = 5u, UI_DISPLAY_ID, UI_PEAK_ID, UI_POSITION_ID, UI_CAL_ID, UI_CLEAR_ID, UI_GUARD_ID, UI_LV_ID, UI_ZOOM_PROBE_ID
+    UI_STATUS_ID = 5u, UI_DISPLAY_ID, UI_PEAK_ID, UI_POSITION_ID, UI_CAL_ID, UI_CLEAR_ID, UI_GUARD_ID,
+    UI_DIAG_ID, UI_DIAG_FIRST, UI_HALF=UI_DIAG_FIRST, UI_SD_LOG=UI_DIAG_FIRST+1u, UI_DIAG_LAST=UI_DIAG_FIRST+3u
 };
 
 #define CHUNK_BYTES      FX_SERVICE_BYTES
@@ -77,16 +78,17 @@ enum {
     ST_UI_QUERY,
     ST_UI_PAGE,
     ST_UI_MODE,
+    ST_UI_LOG, ST_UI_HALF,
     ST_UI_ZOOM,
     ST_UI_SENS,
     ST_UI_DISPLAY, ST_UI_PEAK, ST_UI_POSITION, ST_UI_CAL, ST_UI_CLEAR, ST_UI_GUARD,
-    ST_UI_LV, ST_UI_ZOOM_PROBE, ST_UI_STATUS,
+    ST_UI_DIAG, ST_UI_ROW,
     ST_IDLE,
     ST_EVENTS,
     ST_WRITE_CFG,
     ST_CALL_TICK,
     ST_READ_STATUS,
-    ST_SYNC_LV, ST_SYNC_ZOOM_PROBE, ST_SYNC_STATUS,
+    ST_SYNC_STATUS, ST_SYNC_ROW, ST_LOG_READ, ST_LOG_IO,
     ST_STOP_UNHOOK,
     ST_STOP_UNHOOK_CLEAN,
     ST_STOP_UNHOOK_SYNC,
@@ -97,7 +99,7 @@ enum {
 
 static FxSdkClient client;
 static uint32_t stage, stopping, stop_start, preflight_err, ui_caps, ui_done;
-static uint32_t resume_ui;
+static uint32_t ui_retries, resume_ui, diag_row, diag_details, tick_started, diag_missing;
 static uint32_t sub_idx, upload_off, probe_page;
 
 static uint64_t trans_handle, mach_handle, mem_handle;
@@ -118,7 +120,7 @@ static uint64_t next_events_ms = 0u;
 static ZfSplitCtrl ctrl_snap;
 static uint32_t cfg_failed, tick_failed, read_failed;
 static uint32_t cfg_buf[9];
-static uint32_t display, peak=1u, position, cal_action, guard;
+static uint32_t display, peak=1u, position, cal_action, guard, half_hide;
 static SpPrefs prefs;
 static uint64_t save_at;
 static uint32_t load_attempts, cfg_attempts;
@@ -126,6 +128,8 @@ static uint64_t cfg_retry_at;
 
 static void current_record(uint8_t *r) {
     pref_encode(r,mode,loupe_zoom,sensitivity,display,peak,position,guard);
+    r[12]=(uint8_t)half_hide;
+    r[15]=pref_check(r);
 }
 static FxResult submit_pref(const FxServiceModule *api) {
     if (prefs.op==P_BIND) return fx_sdk_open(&client,api,"card.files",1u);
@@ -159,6 +163,7 @@ static void copy_str(char *d, uint32_t cap, const char *s) {
     while (s && s[i] && i + 1u < cap) { d[i] = s[i]; ++i; }
     if (cap) d[i] = '\0';
 }
+#include "card_trace.h"
 
 static uint32_t append_str(char *d, uint32_t pos, uint32_t cap, const char *s) {
     while (s && *s && pos + 1u < cap) d[pos++] = *s++;
@@ -201,58 +206,104 @@ static __attribute__((noinline)) FxResult do_machine(const FxServiceModule *api,
 }
 
 static __attribute__((noinline)) FxResult call_stub(const FxServiceModule *api, uint32_t op) {
-    const uint64_t a[8] = { op, shm_va, api->time_ms, 0u, 0u, 0u, 0u, 0u };
+    tick_started=(uint32_t)api->time_ms;
+    const uint64_t a[8] = { op, shm_va, api->time_ms,
+        op==ZF_SP_OP_TICK && trace.state==LOG_ACTIVE ? trace.count+1u : 0u, 0u, 0u, 0u, 0u };
     return fx_sdk_platform(&client, api, FX_BIND_CALL, stub_fn_handle, 0u, 0u, a, sizeof(a));
 }
 
-static __attribute__((noinline)) void format_status(char *out, uint32_t cap) {
-    uint32_t p = 0u;
-    out[0] = '\0';
-    if (preflight_err) { append_str(out, p, cap, "Preflight guard - disabled"); return; }
-    if (mode == ZF_SP_MODE_OFF) { append_str(out, p, cap, "Off - stock focus box"); return; }
-    if (ctrl_snap.page_unknown) { append_str(out,p,cap,"Page unreadable"); return; }
-    if (cfg_failed) { append_str(out,p,cap,"Config failed"); return; }
-    if (tick_failed) { append_str(out,p,cap,"Tick failed"); return; }
-    if (read_failed) { append_str(out,p,cap,"Read failed"); return; }
-    if (ctrl_snap.last_pause) {
+/* Native full-page child. Three rows plus SD logging and half-press controls
+ * fit the inline window. Both columns must fit the camera, regardless
+ * of how much text the wire protocol accepts. */
+static const char *device_name(uint32_t dev) {
+    return dev==4u ? "EVF" : dev==1u ? "LCD" : dev==2u ? "HD" : "-";
+}
+static void field(char *out, const char *prefix, uint32_t value) {
+    uint32_t n=0;
+    while (n<FX_UI_TEXT-1u && out[n]) ++n;
+    n=append_str(out,n,FX_UI_TEXT,prefix);
+    append_i32(out,n,FX_UI_TEXT,(int32_t)value);
+}
+static void hud_row(FxUiControl *r, uint32_t v, int previous) {
+    char *l=r->label,*t=r->text;
+    if (!v) copy_str(l,FX_UI_TEXT,previous ? "Previous" : "Latest");
+    else {
+        uint32_t n=append_str(l,0,FX_UI_TEXT,previous ? "-" : "");
+        uint32_t a=(v>>16)&255u, dev=(v>>24)&7u;
+        const char *name=device_name(dev);
+        if (previous && a>=10u && ((v>>11)&31u)>=10u && (v>>27)>=10u)
+            name=dev==4u ? "E" : "L";
+        n=append_str(l,n,FX_UI_TEXT,name);
+        if (a==255u) append_str(l,n,FX_UI_TEXT,"A?");
+        else field(l,"A",a);
+        field(l,"L",(v>>11)&31u);
+        field(l,"N",v>>27);
+        field(t,(v&1024u) ? "V" : "!V",v&31u);
+        field(t," T",(v>>5)&31u);
+    }
+    if (previous) field(t," E",ctrl_snap.zoom.early);
+    else field(t," S",ctrl_snap.seen);
+}
+static void diagnostic_row(FxUiControl *r, uint32_t row) {
+    char *l=r->label,*t=r->text;
+    r->parent=UI_DIAG_ID;
+    r->id=row==0u ? UI_STATUS_ID : UI_DIAG_FIRST+row-1u;
+    r->kind=FX_UI_ACTION;
+    if (row==4u) {
+        static const char state[][10]={"Default","Loaded","Saving","Saved","SD err","Recover"};
+        copy_str(l,FX_UI_TEXT,diag_details==3u ? "OK Summary" : diag_details==2u ? "OK Zoom" : diag_details ? "OK Live" : "OK Details");
+        copy_str(t,FX_UI_TEXT,"7.17 ");
+        append_str(t,5u,FX_UI_TEXT,state[prefs.state<=PS_RECOVERED ? prefs.state : PS_ERROR]);
+    } else if (diag_details==1u) hud_row(r,row ? ctrl_snap.ui_prev : ctrl_snap.ui_last,row!=0u);
+    else if (diag_details) {
+        uint32_t z=diag_details-2u, unit=row%2u, wh=ctrl_snap.probe[z][unit];
+        uint32_t n=append_str(l,0,FX_UI_TEXT,device_name(ctrl_snap.probe_dev[z]));
+        append_str(l,n,FX_UI_TEXT,z ? " Zoom" : " LV");
+        field(l," ",unit);
+        if (!wh) copy_str(t,FX_UI_TEXT,"-");
+        else {
+            field(t,unit && ctrl_snap.same_source[z] ? "=" : "",wh&65535u);
+            field(t,"x",wh>>16);
+        }
+    } else if (row==0u) {
+        static const char step[][12]={"Ready","Zoom","Settle","MF box","Sample",
+                                         "Binding","Read fail","Drawing","Back","Reopen"};
+        const SpZoomGate *z=&ctrl_snap.zoom;
+        const char *err=preflight_err ? "Preflight" : cfg_failed ? "Config" :
+            tick_failed ? "Tick" : read_failed ? "Read" : mode==0u ? "Off" : 0;
+        if (err) copy_str(l,FX_UI_TEXT,err);
+        else {
+            field(l,"Z",z->result);
+            append_str(l,2u,FX_UI_TEXT," ");
+            append_str(l,3u,FX_UI_TEXT,step[z->result<10u ? z->result : 0u]);
+        }
+        copy_str(t,FX_UI_TEXT,z->live==2u ? "M?" : z->live ? "M1" : "M0");
+        field(t," +",z->starts%1000u);
+        field(t," -",z->ends%1000u);
+    } else if (row<=2u) hud_row(r,row==1u ? ctrl_snap.ui_last : ctrl_snap.ui_prev,row==2u);
+    else {
         uint32_t v=ctrl_snap.last_pause;
-        p=append_str(out,p,cap,"Last P");
-        p=append_i32(out,p,cap,(int32_t)(v>>24));
-        p=append_str(out,p,cap," A");
-        p=append_i32(out,p,cap,(int32_t)((v>>16)&255u));
-        p=append_str(out,p,cap," L");
-        p=append_i32(out,p,cap,(int32_t)((v>>8)&255u));
-        p=append_str(out,p,cap," F");
-        p=append_i32(out,p,cap,(int32_t)(v&255u));
-        p=append_str(out,p,cap," Prev");
-        append_i32(out,p,cap,(int32_t)(ctrl_snap.prev_pause>>24));
-        return;
+        if (v) {
+            field(l,"P",v>>24);
+            field(l," A",(v>>16)&255u);
+            field(l,"L",(v>>8)&255u);
+            field(t,"F",v&255u);
+            if ((v>>24)==7u) {
+                const SpTargetRecovery *s=&ctrl_snap.recovery;
+                field(l," H",s->contact);
+                field(t," R",s->repairs%100u);
+                field(t,"/",s->losses%100u);
+            } else field(t," Prev P",ctrl_snap.prev_pause>>24);
+        } else {
+            static const char why[][12]={"Waiting","Not live","Inactive","Layout","Page","Not MF",
+                                            "Display","Surface","Draw error","No sample","Draw sent","No MF box"};
+            copy_str(l,FX_UI_TEXT,ctrl_snap.page_unknown ? "Page unknown" :
+                     why[ctrl_snap.progress<=11u ? ctrl_snap.progress : 0u]);
+            if (ctrl_snap.draw_error) field(t,"Err ",ctrl_snap.draw_error&65535u);
+            else copy_str(t,FX_UI_TEXT,ctrl_snap.cal_status==1u ? "Cal OK" :
+                     ctrl_snap.cal_status==2u ? "Cal rejected" : device_name(ctrl_snap.diag_dev));
+        }
     }
-    const char *reason;
-    switch (ctrl_snap.progress) {
-    case 1: reason = "No shooting view"; break;
-    case 2: reason = "View inactive"; break;
-    case 3: reason = "Layout / zoom"; break;
-    case 4: reason = "Page blocked"; break;
-    case 5: reason = "Not MF"; break;
-    case 6: reason = "Display disabled"; break;
-    case 7: reason = "Surface"; break;
-    case 8: reason = "Draw error"; break;
-    case 9: reason = "No LV sample"; break;
-    case 10: reason = "Draw sent"; break;
-    case 11: reason = "No focus box"; break;
-    default: reason = "Press OK to read"; break;
-    }
-    p = append_str(out,p,cap,reason);
-    if (ctrl_snap.progress == 7u || ctrl_snap.progress == 8u) {
-        p = append_str(out,p,cap," ");
-        p = append_i32(out,p,cap,(int32_t)ctrl_snap.draw_error);
-    }
-    if (ctrl_snap.diag_dev) p = append_str(out,p,cap,
-        ctrl_snap.diag_dev == 4u ? " EVF" : ctrl_snap.diag_dev == 2u ? " HDMI" : " LCD");
-    if (ctrl_snap.cal_status == 1u) append_str(out,p,cap," Cal OK");
-    else if (ctrl_snap.cal_status == 2u) append_str(out,p,cap," Cal rejected");
-
 }
 
 static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, uint32_t st) {
@@ -266,7 +317,7 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.kind = FX_UI_PAGE;
         if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
         copy_str(c.label, sizeof(c.label), "Split prism");
-        copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.8");
+        copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.17");
     } else if (st == ST_UI_MODE) {
         c.id = UI_MODE_ID;
         c.parent = UI_PAGE_ID;
@@ -281,6 +332,20 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         copy_str(c.options[2], sizeof(c.options[2]), "MF Split Prism");
         copy_str(c.options[3], sizeof(c.options[3]), "MF Loupe + Debug");
         copy_str(c.options[4], sizeof(c.options[4]), "MF Split + Debug");
+    } else if (st==ST_UI_LOG || st==ST_SYNC_STATUS) {
+        c.id=UI_SD_LOG;
+        c.parent=UI_PAGE_ID;
+        c.kind=FX_UI_ACTION;
+        copy_str(c.label,FX_UI_TEXT,trace.state==LOG_ACTIVE ? "Stop SD log" : "Start SD log");
+        if (trace.error) copy_str(c.text,FX_UI_TEXT,"SD error");
+        else if (trace.state==LOG_ACTIVE) trace_name(c.text);
+        else copy_str(c.text,FX_UI_TEXT,trace.ending==2u ? "Limit saved" : trace.ending ? "Saved" : "Off");
+    } else if (st==ST_UI_HALF) {
+        c.id=UI_HALF; c.parent=UI_PAGE_ID; c.kind=FX_UI_CHOICE;
+        c.option_count=2u; c.value=half_hide;
+        copy_str(c.label,FX_UI_TEXT,"Half hide");
+        copy_str(c.options[0],sizeof(c.options[0]),"Off");
+        copy_str(c.options[1],sizeof(c.options[1]),"On");
     } else if (st == ST_UI_ZOOM) {
         c.id = UI_ZOOM_ID;
         c.parent = UI_PAGE_ID;
@@ -349,57 +414,12 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
             c.id = st == ST_UI_CAL ? UI_CAL_ID : UI_CLEAR_ID;
             copy_str(c.label, sizeof(c.label), st == ST_UI_CAL ? "Set center Y" : "Reset center Y");
         }
-    } else if (st == ST_UI_LV || st == ST_SYNC_LV || st == ST_UI_ZOOM_PROBE || st == ST_SYNC_ZOOM_PROBE) {
-        uint32_t z = (st == ST_UI_ZOOM_PROBE || st == ST_SYNC_ZOOM_PROBE);
-        c.id = z ? UI_ZOOM_PROBE_ID : UI_LV_ID;
-        c.parent = UI_PAGE_ID;
-        c.kind = FX_UI_ACTION;
-        if (mode==ZF_SP_MODE_MF_LOUPE_DBG) {
-            copy_str(c.label,sizeof(c.label),z ? "HUD previous" : "HUD latest");
-            uint32_t v=z ? ctrl_snap.ui_prev : ctrl_snap.ui_last;
-            uint32_t n=append_str(c.text,0u,sizeof(c.text),!v ? "-" :
-                                  ((v>>24)&7u)==4u ? "EVF" : ((v>>24)&7u)==1u ? "LCD" : "HDMI");
-            if (v) {
-                n=append_str(c.text,n,sizeof(c.text)," A");
-                n=append_i32(c.text,n,sizeof(c.text),(v>>16)&255u);
-                n=append_str(c.text,n,sizeof(c.text),"L");
-                n=append_i32(c.text,n,sizeof(c.text),(v>>11)&31u);
-                n=append_str(c.text,n,sizeof(c.text)," N");
-                n=append_i32(c.text,n,sizeof(c.text),(int32_t)(v>>27));
-                n=append_str(c.text,n,sizeof(c.text),v&1024u ? " V" : " !V");
-                n=append_i32(c.text,n,sizeof(c.text),v&31u);
-                n=append_str(c.text,n,sizeof(c.text),"T");
-                n=append_i32(c.text,n,sizeof(c.text),(v>>5)&31u);
-            }
-            n=append_str(c.text,n,sizeof(c.text)," S");
-            append_i32(c.text,n,sizeof(c.text),(int32_t)ctrl_snap.seen);
-        } else {
-            copy_str(c.label, sizeof(c.label), z ? "Native zoom" : "Normal LV");
-            if (!ctrl_snap.probe_dev[z]) copy_str(c.text,sizeof(c.text),"No data");
-            else {
-                uint32_t n = append_str(c.text,0u,sizeof(c.text),ctrl_snap.probe_dev[z] == 4u ?
-                                        "EVF " : ctrl_snap.probe_dev[z] == 1u ? "LCD " : "HDMI ");
-                for (uint32_t i=0; i<2u; ++i) {
-                    uint32_t wh = ctrl_snap.probe[z][i];
-                    if (i) n = append_str(c.text,n,sizeof(c.text),ctrl_snap.same_source[z] ? "=" : "/");
-                    if (!wh) { n = append_str(c.text,n,sizeof(c.text),"-"); continue; }
-                    n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh & 0xffffu));
-                    n = append_str(c.text,n,sizeof(c.text),"x");
-                    n = append_i32(c.text,n,sizeof(c.text),(int32_t)(wh >> 16));
-                }
-            }
-        }
-    } else {
-        c.id = UI_STATUS_ID;
-        c.parent = UI_PAGE_ID;
-        c.kind = FX_UI_ACTION;
-        static const char labels[][22] = {
-            "Status 7.8 Defaults", "Status 7.8 Loaded", "Status 7.8 Saving",
-            "Status 7.8 Saved", "Status 7.8 Card error", "Status 7.8 Recovered"
-        };
-        copy_str(c.label, sizeof(c.label), labels[prefs.state<=PS_RECOVERED ? prefs.state : PS_ERROR]);
-        format_status(c.text, sizeof(c.text));
-    }
+    } else if (st==ST_UI_DIAG) {
+        c.id=UI_DIAG_ID;
+        c.parent=UI_PAGE_ID;
+        c.kind=FX_UI_PAGE;
+        copy_str(c.label,sizeof(c.label),"Diagnostics");
+    } else diagnostic_row(&c,diag_row);
     return fx_sdk_ui(&client, api, &c);
 }
 
@@ -408,9 +428,18 @@ static __attribute__((noinline)) void fail_preflight(void) {
     stage = ui_done ? ST_SYNC_STATUS : ST_UI_QUERY;
 }
 
-static __attribute__((noinline)) void begin_stop(void) {
+static __attribute__((noinline)) void begin_stop(uint64_t now) {
     stopping = 1u;
     if (prefs.handle) { prefs.op=P_ABORT; stage=ST_PREF_IO; return; }
+    if (trace.state==LOG_ACTIVE) {
+        trace_finish(now,3u);
+        if (trace.frames_pending) { stage=ST_LOG_READ; return; }
+        trace_prepare();
+    }
+    if (trace.handle && trace.state!=LOG_OFF) {
+        if (trace.state!=LOG_FLUSH) trace.state=LOG_CLOSE;
+        stage=ST_LOG_IO;return;
+    }
     if (rect_hook_armed && pa_rect) stage = ST_STOP_UNHOOK;
     else if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
     else if (mem_handle && shm_handle) stage = ST_STOP_FREE;
@@ -426,7 +455,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
 
     const uint64_t now = api->time_ms;
     if (api->event == FX_EVENT_STOP && !stopping) { stopping = 1u; stop_start = 1u; }
-    if (stop_start && !client.pending) { stop_start = 0u; begin_stop(); }
+    if (stop_start && !client.pending) { stop_start = 0u; begin_stop(now); }
 
     if (client.pending) {
         FxServiceReply reply;
@@ -436,11 +465,27 @@ int fenestra_module_entry(const FxModuleServices *base) {
         /* fx_sdk_take consumed this reply. Fall through to the submission
            switch on the next invocation to retry the same operation. */
         if (reply.result == FX_BUSY) {
+            if (stage==ST_LOG_READ || stage==ST_LOG_IO) {
+                if (++trace.busy>=3u) {
+                    trace_fail();
+                    stage=trace.state==LOG_OFF ? ST_IDLE : ST_LOG_IO;
+                    if (stopping && stage==ST_IDLE) begin_stop(now);
+                }
+                return 0;
+            }
             /* An unready menu service must not block live view. */
             if (stage == ST_EVENTS) {
                 next_events_ms = now + EVENTS_PERIOD_MS;
                 stage = ST_IDLE;
-            } else if (stage >= ST_UI_QUERY && stage <= ST_UI_STATUS &&
+            } else if ((stage==ST_SYNC_STATUS || stage==ST_SYNC_ROW ||
+                       stage==ST_UI_DIAG || stage==ST_UI_ROW) && ++ui_retries>=3u) {
+                /* A busy child page must not block the root log action or
+                   monopolize input polling. Retry on the next focus. */
+                ui_retries=status_dirty=0u;
+                if (stage==ST_UI_DIAG) diag_missing=1u;
+                ui_done=1u;
+                stage=ST_IDLE;
+            } else if (((stage >= ST_UI_QUERY && stage <= ST_UI_ROW) || stage==ST_SYNC_ROW || stage==ST_SYNC_STATUS) &&
                        !preflight_err && stub_fn_handle && !cfg_dirty && !stopping) {
                 resume_ui = stage;
                 stage = ST_CALL_TICK;
@@ -449,7 +494,23 @@ int fenestra_module_entry(const FxModuleServices *base) {
         }
         const int ok = (reply.result == FX_OK);
 
+        if ((stage>=ST_UI_PAGE && stage<=ST_UI_ROW) || stage==ST_SYNC_STATUS || stage==ST_SYNC_ROW) {
+            if (!ok && ui_retries++<2u) return 0;
+            ui_retries=0u;
+        }
         switch (stage) {
+        case ST_LOG_READ:
+            if (!ok || reply.value[0]!=sizeof(trace.frames)) trace_fail();
+            else trace_prepare();
+            stage=trace.state==LOG_ACTIVE ? ST_IDLE : ST_LOG_IO;
+            break;
+        case ST_LOG_IO:
+            trace_reply(&reply,now);
+            if (trace.state==LOG_ACTIVE || trace.state==LOG_OFF) {
+                stage=ST_IDLE;
+                if (stopping) begin_stop(now);
+            }
+            break;
         case ST_OPEN_TRANS:
             if (ok && reply.value[0]) { trans_handle = reply.value[0]; stage = ST_OPEN_MACH; }
             else fail_preflight();
@@ -568,17 +629,20 @@ int fenestra_module_entry(const FxModuleServices *base) {
             pref_reply(&prefs,ok,reply.result==FX_EMPTY || (uint32_t)reply.value[3]==0x80000010u,
                        reply.value[0],reply.data,reply.bytes);
             if (prefs.op!=P_DONE) break;
-            if (stopping) { begin_stop(); break; }
+            if (stopping) { begin_stop(now); break; }
             if (!ui_done) {
                 if (prefs.state==PS_ERROR && !prefs.valid && load_attempts++<2u && !prefs.handle && !prefs.next) {
                     prefs=(SpPrefs){0}; prefs.op=P_BIND; break;
                 }
                 if (prefs.valid) {
                     mode=prefs.last[5]; loupe_zoom=prefs.last[6]; sensitivity=prefs.last[7];
-                    display=prefs.last[8]; peak=prefs.last[9]; position=prefs.last[10]; guard=prefs.last[11];
+                    display=prefs.last[8]; peak=prefs.last[9]; position=prefs.last[10]; guard=prefs.last[11]; half_hide=prefs.last[12];
                 }
                 stage=ST_IDLE; /* Apply loaded preferences before menu setup. */
-            } else stage=ST_SYNC_STATUS;
+            } else {
+                trace_record(now,REC_PREF,(uint32_t)reply.result,prefs.state,prefs.slot);
+                stage=ST_SYNC_STATUS;
+            }
             break;
 
         case ST_UI_QUERY:
@@ -590,7 +654,9 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage = ST_UI_PAGE;
             break;
         case ST_UI_PAGE:   stage = ST_UI_MODE; break;
-        case ST_UI_MODE:   stage = ST_UI_ZOOM; break;
+        case ST_UI_MODE:   stage = ST_UI_LOG; break;
+        case ST_UI_LOG:    stage = ST_UI_HALF; break;
+        case ST_UI_HALF:   stage = ST_UI_ZOOM; break;
         case ST_UI_ZOOM:   stage = ST_UI_SENS; break;
         case ST_UI_SENS: stage = ST_UI_DISPLAY; break;
         case ST_UI_DISPLAY: stage = ST_UI_PEAK; break;
@@ -598,10 +664,16 @@ int fenestra_module_entry(const FxModuleServices *base) {
         case ST_UI_POSITION: stage = ST_UI_CAL; break;
         case ST_UI_CAL: stage = ST_UI_CLEAR; break;
         case ST_UI_CLEAR: stage = ST_UI_GUARD; break;
-        case ST_UI_GUARD: stage = ST_UI_LV; break;
-        case ST_UI_LV: stage = ST_UI_ZOOM_PROBE; break;
-        case ST_UI_ZOOM_PROBE: stage = ST_UI_STATUS; break;
-        case ST_UI_STATUS: ui_done = 1u; stage = ST_IDLE; next_tick_ms = now; next_events_ms = now + 100u; break;
+        case ST_UI_GUARD: stage = ST_UI_DIAG; break;
+        case ST_UI_DIAG:
+            diag_missing=!ok;
+            if (!ok) { ui_done=1u;status_dirty=0u;stage=ST_IDLE;break; }
+            diag_row=0u;stage=ST_UI_ROW;break;
+        case ST_UI_ROW:
+            diag_row+=diag_row==0u ? 3u : 1u;
+            if (diag_row<5u) break;
+            ui_done=1u; stage=ST_IDLE; next_tick_ms=now; next_events_ms=now+100u;
+            break;
 
         case ST_EVENTS:
             stage = ST_IDLE;
@@ -610,7 +682,14 @@ int fenestra_module_entry(const FxModuleServices *base) {
                 uint8_t before[16]; current_record(before);
                 FxUiEvent ev;
                 for (uint32_t i = 0u; i < sizeof(ev); ++i) ((uint8_t *)&ev)[i] = reply.data[i];
-                if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < ZF_SP_MODE_COUNT && !preflight_err) {
+                trace_record(now,REC_INPUT,ev.event,ev.control,ev.value);
+                if (ev.event==FX_INPUT_ACTIVATE && ev.control==UI_SD_LOG) {
+                    if (trace.state==LOG_OFF) trace_start(now);
+                    else trace_finish(now,1u);
+                } else if (ev.event==FX_INPUT_CHANGE && ev.control==UI_HALF && ev.value<2u) {
+                    half_hide=ev.value;
+                    cfg_dirty=1u;
+                } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < ZF_SP_MODE_COUNT && !preflight_err) {
                     mode = ev.value;
                     cfg_reset = 1u;
                     cfg_dirty = 1u;
@@ -639,8 +718,13 @@ int fenestra_module_entry(const FxModuleServices *base) {
                 } else if (!preflight_err && ev.event == FX_INPUT_CHANGE && ev.control == UI_GUARD_ID && ev.value < 2u) {
                     guard = ev.value;
                     cfg_dirty = 1u;
-                } else if (ev.event == FX_INPUT_ACTIVATE && (ev.control == UI_STATUS_ID || ev.control == UI_LV_ID || ev.control == UI_ZOOM_PROBE_ID)) {
-                    status_dirty = 1u;
+                } else if (ev.event==FX_INPUT_FOCUS && (ev.control==UI_DIAG_ID || ev.control==UI_PAGE_ID)) {
+                    diag_details=0u;
+                    status_dirty=1u;
+                } else if (ev.event==FX_INPUT_ACTIVATE && (ev.control==UI_STATUS_ID ||
+                           (ev.control>=UI_DIAG_FIRST && ev.control<=UI_DIAG_LAST))) {
+                    if (ev.control==UI_DIAG_LAST) diag_details=(diag_details+1u)%4u;
+                    status_dirty=1u;
                 }
                 uint8_t after[16]; current_record(after);
                 if (!pref_same(before,after)) {
@@ -656,14 +740,17 @@ int fenestra_module_entry(const FxModuleServices *base) {
             break;
 
         case ST_WRITE_CFG:
+            trace_record(now,REC_CONFIG,(uint32_t)reply.result,cfg_buf[3],cal_action);
             cfg_failed = !ok;
             if (!ok) status_dirty = 1u;
             cfg_dirty = !ok;
             if (ok) { cfg_reset=cal_action=cfg_attempts=0u; cfg_retry_at=0u; }
             else { cfg_retry_at=now+(cfg_attempts++<3u ? 60u : 1000u); }
-            stage = ok ? ST_CALL_TICK : ST_IDLE;
+            stage = ok && trace.state!=LOG_ACTIVE ? ST_CALL_TICK : ST_IDLE;
             break;
         case ST_CALL_TICK:
+            trace_record(now,ok && reply.value[0]!=0xffu ? REC_TICK : REC_ERROR,
+                         (uint32_t)reply.result,(uint32_t)reply.value[0],(uint32_t)now-tick_started);
             tick_failed = !ok;
             next_tick_ms = (mode == ZF_SP_MODE_OFF) ? (now + IDLE_PERIOD_MS) : now;
             if (resume_ui) { stage = resume_ui; resume_ui = 0u; }
@@ -671,14 +758,15 @@ int fenestra_module_entry(const FxModuleServices *base) {
             break;
         case ST_READ_STATUS:
             read_failed = !ok;
-            stage = (mode==ZF_SP_MODE_MF_LOUPE_DBG || mode==ZF_SP_MODE_MF_LOUPE) ? ST_SYNC_LV : ST_SYNC_STATUS;
-            break;
-        case ST_SYNC_LV: stage = ST_SYNC_ZOOM_PROBE; break;
-        case ST_SYNC_ZOOM_PROBE: stage = ST_SYNC_STATUS;
+            stage=ST_SYNC_STATUS;
             break;
         case ST_SYNC_STATUS:
-            status_dirty = 0u;
-            stage = ST_IDLE;
+            diag_row=0u;stage=diag_missing ? ST_UI_DIAG : ST_SYNC_ROW;break;
+        case ST_SYNC_ROW:
+            diag_row+=diag_row==0u ? 3u : 1u;
+            if (diag_row<5u) break;
+            status_dirty=0u;
+            stage=ST_IDLE;
             break;
 
         case ST_STOP_UNHOOK:
@@ -704,16 +792,24 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage = ST_IDLE;
             break;
         }
-        if (stop_start && !client.pending) { stop_start = 0u; begin_stop(); }
+        if (stop_start && !client.pending) { stop_start = 0u; begin_stop(now); }
     }
 
     if (stage == ST_DISABLED || client.pending) return 0;
 
+    if (stage==ST_CALL_TICK && trace.state==LOG_ACTIVE && trace.count>=SP_TRACE_BATCH-1u)
+        stage=ST_IDLE;
     if (stage == ST_IDLE) {
-        if (!preflight_err && stub_fn_handle && cfg_dirty && now>=cfg_retry_at) {
+        if (trace.state==LOG_ACTIVE && trace.seq>=SP_LOG_LIMIT-1u) trace_finish(now,2u);
+        if (trace.state!=LOG_OFF && trace.state!=LOG_ACTIVE) stage=ST_LOG_IO;
+        else if (trace.state==LOG_ACTIVE && (trace.ending || trace.count>=SP_TRACE_BATCH-1u ||
+                 (trace.count && now>=trace.flush_at))) {
+            if (trace.frames_pending) stage=ST_LOG_READ;
+            else { trace_prepare(); stage=ST_LOG_IO; }
+        } else if (!preflight_err && stub_fn_handle && cfg_dirty && now>=cfg_retry_at) {
             cfg_buf[0] = mode; cfg_buf[1] = loupe_zoom; cfg_buf[2] = sensitivity; cfg_buf[3] = cfg_reset | 2u;
             cfg_buf[4] = display; cfg_buf[5] = peak; cfg_buf[6] = position;
-            cfg_buf[7] = cal_action; cfg_buf[8] = guard;
+            cfg_buf[7] = cal_action; cfg_buf[8] = guard | (half_hide<<1);
             stage = ST_WRITE_CFG;
         } else if (!ui_done) {
             if (!preflight_err && cfg_dirty && cfg_attempts && cfg_attempts<=3u) return 0;
@@ -737,6 +833,11 @@ int fenestra_module_entry(const FxModuleServices *base) {
     }
 
     switch (stage) {
+    case ST_LOG_READ:
+        (void)fx_sdk_memory_module(&client,api,mem_handle,shm_handle,SP_TRACE_OFF,
+                                   trace.frames,(uint32_t)sizeof(trace.frames),1u);
+        break;
+    case ST_LOG_IO: (void)trace_io(api);break;
     case ST_PREF_IO:         (void)submit_pref(api); break;
     case ST_OPEN_TRANS:      (void)fx_sdk_open(&client, api, "core.translation", 1u); break;
     case ST_OPEN_MACH:       (void)fx_sdk_open(&client, api, "core.machine", 1u); break;
@@ -797,6 +898,8 @@ int fenestra_module_entry(const FxModuleServices *base) {
     case ST_UI_QUERY:        (void)fx_sdk_ui_query(&client, api, 0u); break;
     case ST_UI_PAGE:
     case ST_UI_MODE:
+    case ST_UI_LOG:
+    case ST_UI_HALF:
     case ST_UI_ZOOM:
     case ST_UI_SENS:
     case ST_UI_DISPLAY:
@@ -805,12 +908,11 @@ int fenestra_module_entry(const FxModuleServices *base) {
     case ST_UI_CAL:
     case ST_UI_CLEAR:
     case ST_UI_GUARD:
-    case ST_UI_LV:
-    case ST_UI_ZOOM_PROBE:
-    case ST_SYNC_LV:
-    case ST_SYNC_ZOOM_PROBE:
-    case ST_UI_STATUS:
-    case ST_SYNC_STATUS:     (void)submit_ui(api, stage); break;
+    case ST_UI_DIAG:
+    case ST_UI_ROW:
+    case ST_SYNC_STATUS:
+    case ST_SYNC_ROW:
+        (void)submit_ui(api,stage);break;
     case ST_EVENTS:          (void)fx_sdk_events(&client, api); break;
     case ST_WRITE_CFG:
         (void)fx_sdk_memory_module(&client, api, mem_handle, shm_handle,
