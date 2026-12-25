@@ -12,9 +12,10 @@ On-camera testing confirmed that the loupe hides during the camera’s built-in 
 
 ## Known issues in v7.8
 
-1. **The loupe can flicker or disappear, especially with lenses that have electronic contacts.** When the camera confirms focus, the stock focus point may repeatedly replace the loupe. Half-pressing the shutter can also make it disappear. The issue is intermittent and we’re still investigating the cause.
-2. **In the EVF, the loupe can cover the prompt to extend a retractable lens.**
-3. **Split-image and microprism simulations remain unreliable.** They can jump or lag behind the focus ring. Both modes are for development only. Do not use them to judge focus.
+1. **The loupe may stay hidden after you exit Nikon’s built-in zoom.** Press MENU to open the camera menu, then return to shooting. The loupe should reappear without changing any settings.
+2. **The loupe can flicker or disappear, especially with lenses that have electronic contacts.** When the camera confirms focus, the stock focus point may repeatedly replace the loupe. Half-pressing the shutter can also make it disappear. The issue is intermittent and we’re still investigating the cause.
+3. **In the EVF, the loupe can cover the prompt to extend a retractable lens.**
+4. **Split-image and microprism simulations remain unreliable.** They can jump or lag behind the focus ring. Both modes are for development only. Do not use them to judge focus.
 
 The loupe enlarges the existing live-view feed. Higher magnification makes the image larger without resolving extra detail. Detail and refresh rate can fall short of native zoom. The module leaves the camera’s zoom button and custom-button assignments alone. Use native zoom for a critical focus check.
 
