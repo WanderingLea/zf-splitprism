@@ -7,6 +7,11 @@
 
 ![MF PiP enlarges the maple leaf while preserving the full composition. A green rim indicates focus confirmation.](docs/images/l06/pip.jpg)
 
+> [!TIP]
+> **Recommended setting · Hide the persistent focus point in MF**
+>
+> On the camera, go to **MENU → Custom Settings Menu (pencil icon) → a10 Focus point display → Manual focus mode → OFF**. The native focus box appears only while you select a focus point, keeping magnified detail clear. This is especially useful with the borderless Small Patch. [Nikon Z f Reference Guide](https://onlinemanual.nikonimglib.com/zf/en/csma_focus_point_display_200.html)
+
 ## Known issues in L06
 
 - **65:24 (36 × 13) disables every magnifier preset.** With the extra image areas provided by zf-mods, selecting this crop makes the entire magnified area disappear, even when a preset is selected. This was observed on camera and remains unresolved. Other extra crops have not been confirmed.
