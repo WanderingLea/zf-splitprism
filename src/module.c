@@ -1,4 +1,5 @@
-/* zf-splitprism.wlm v7.17 -- Thin high-FPS EL0 Fenestra controller for Nikon K2 Loupe & Split-Prism.
+#define SP_MAIN 1
+/* zf-splitprism.wlm L06 -- control only. Rendering belongs to the paired LUT plugin.
  * Target: Nikon Zf (C 3.01, Fenestra ABI 1).
  */
 #include "fenestra_sdk.h"
@@ -57,8 +58,8 @@ enum {
     ST_OPEN_MEM,
     ST_PROBE_CAVE_R,
     ST_PROBE_CAVE_W,
-    ST_PROBE_RECT_R,
-    ST_PROBE_RECT_W,
+
+
     ST_READ_RECT_ORIG,
     ST_PREFLIGHT_PROBE,
     ST_PREFLIGHT_READ,
@@ -66,14 +67,10 @@ enum {
     ST_DECL_CAVE_TBL,
     ST_OPEN_CAVE_TBL,
     ST_UPLOAD_STUB,
-    ST_PATCH_SHM_SLOT,
     ST_CLEAN_STUB,
     ST_SYNC_STUB,
     ST_DECL_STUB_FN,
     ST_OPEN_STUB_FN,
-    ST_INSTALL_RECT_HOOK,
-    ST_CLEAN_RECT_HOOK,
-    ST_SYNC_RECT_HOOK,
     ST_PREF_IO,
     ST_UI_QUERY,
     ST_UI_PAGE,
@@ -84,31 +81,43 @@ enum {
     ST_UI_DISPLAY, ST_UI_PEAK, ST_UI_POSITION, ST_UI_CAL, ST_UI_CLEAR, ST_UI_GUARD,
     ST_UI_DIAG, ST_UI_ROW,
     ST_IDLE,
-    ST_EVENTS,
+    ST_QUEUE27, ST_EVENTS,
     ST_WRITE_CFG,
     ST_CALL_TICK,
     ST_READ_STATUS,
     ST_SYNC_STATUS, ST_SYNC_ROW, ST_LOG_READ, ST_LOG_IO,
-    ST_STOP_UNHOOK,
-    ST_STOP_UNHOOK_CLEAN,
-    ST_STOP_UNHOOK_SYNC,
     ST_STOP_HIDE,
     ST_STOP_FREE,
     ST_DISABLED
 };
 
 static FxSdkClient client;
+static uint32_t q27_count[2],q27_long[2],q27_sum[2],q27_start,q27_fault,q27_skip,q27_direct;
+static uint32_t last_reply, have_reply, pairs, gaps, waits, calls, max_wait, max_call;
+static void measure_pair(uint32_t start, uint32_t end, int good) {
+    uint32_t wait=start-last_reply, call=end-start;
+    if(good && have_reply && wait<10000u && call<10000u && pairs<999999u) {
+        ++pairs;
+        gaps+=wait+call>=30u;
+        waits+=wait>=30u;
+        calls+=call>=30u;
+        if(wait>max_wait) max_wait=wait;
+        if(call>max_call) max_call=call;
+    }
+    last_reply=end;
+    have_reply=good ? 1u : 0u;
+}
 static uint32_t stage, stopping, stop_start, preflight_err, ui_caps, ui_done;
 static uint32_t ui_retries, resume_ui, diag_row, diag_details, tick_started, diag_missing;
 static uint32_t sub_idx, upload_off, probe_page;
 
 static uint64_t trans_handle, mach_handle, mem_handle;
-static uint64_t pa_cave, pa_rect;
+_Static_assert(sizeof(ZfSplitCtrl)<=4096u,"controller page");
+static uint64_t pa_cave;
 static uint64_t cave_tbl_handle, stub_fn_handle;
 static uint64_t shm_handle, shm_va;
-static uint32_t rect_hook_armed;
 
-static uint32_t mode = ZF_SP_MODE_MF_LOUPE;
+static uint32_t mode = 0u; /* L06 first launch: explicit opt-in */
 static uint32_t loupe_zoom = ZF_SP_ZOOM_2_0X;
 static uint32_t sensitivity = ZF_SP_SENS_NORMAL;
 static uint32_t cfg_dirty = 1u;
@@ -150,12 +159,6 @@ static FxResult submit_pref(const FxServiceModule *api) {
     default: break;
     }
     return fx_sdk_platform(&client,api,FX_BIND_CALL,prefs.files,op,0u,&packet,size);
-}
-
-static uint32_t calc_rect_branch_insn(void) {
-    uint64_t target = ZF_SP_CAVE_VA + (uint64_t)ZF_SP_HOOK_OFF;
-    int64_t delta = (int64_t)(target - ZF_SP_RECT_DRAW_VA) >> 2;
-    return UINT32_C(0x14000000) | ((uint32_t)delta & UINT32_C(0x03ffffff));
 }
 
 static void copy_str(char *d, uint32_t cap, const char *s) {
@@ -205,10 +208,21 @@ static __attribute__((noinline)) FxResult do_machine(const FxServiceModule *api,
     return fx_sdk_platform(&client, api, FX_BIND_CALL, mach_handle, op, 0u, &r, sizeof(r));
 }
 
+#ifdef SP_LAB
+static uint32_t lab_last,lab_record;
+#endif
 static __attribute__((noinline)) FxResult call_stub(const FxServiceModule *api, uint32_t op) {
     tick_started=(uint32_t)api->time_ms;
+#ifdef SP_LAB
+    lab_record=op==ZF_SP_OP_TICK && trace.state==LOG_ACTIVE && tick_started-lab_last>=53u;
+#endif
     const uint64_t a[8] = { op, shm_va, api->time_ms,
-        op==ZF_SP_OP_TICK && trace.state==LOG_ACTIVE ? trace.count+1u : 0u, 0u, 0u, 0u, 0u };
+#ifdef SP_LAB
+        lab_record
+#else
+        op==ZF_SP_OP_TICK && trace.state==LOG_ACTIVE
+#endif
+        ? trace.count+1u : 0u, 0u, 0u, 0u, 0u };
     return fx_sdk_platform(&client, api, FX_BIND_CALL, stub_fn_handle, 0u, 0u, a, sizeof(a));
 }
 
@@ -249,10 +263,31 @@ static void diagnostic_row(FxUiControl *r, uint32_t row) {
     r->parent=UI_DIAG_ID;
     r->id=row==0u ? UI_STATUS_ID : UI_DIAG_FIRST+row-1u;
     r->kind=FX_UI_ACTION;
+    if (!diag_details && row<4u) {
+        if(!row) {
+            field(l,"Q47 Cap ",!!(ui_caps&FX_UI_CAP_QUEUE));
+            field(t,"Fail ",q27_fault);
+            field(t," Direct ",q27_count[0]);
+        } else if(row==1u) {
+            field(l,"Quiet ",q27_count[1]);
+            field(t,"L ",q27_long[1]);
+        } else if(row==2u) {
+            field(l,"Pairs ",pairs);
+            field(t,"Gap30 ",gaps);
+        } else {
+            field(l,"Wait30 ",waits); field(l," Max ",max_wait);
+            field(t,"Call30 ",calls); field(t," Max ",max_call);
+        }
+        return;
+    }
     if (row==4u) {
         static const char state[][10]={"Default","Loaded","Saving","Saved","SD err","Recover"};
         copy_str(l,FX_UI_TEXT,diag_details==3u ? "OK Summary" : diag_details==2u ? "OK Zoom" : diag_details ? "OK Live" : "OK Details");
+#ifdef SP_MAIN
+        copy_str(t,FX_UI_TEXT,"Q27 ");
+#else
         copy_str(t,FX_UI_TEXT,"7.17 ");
+#endif
         append_str(t,5u,FX_UI_TEXT,state[prefs.state<=PS_RECOVERED ? prefs.state : PS_ERROR]);
     } else if (diag_details==1u) hud_row(r,row ? ctrl_snap.ui_prev : ctrl_snap.ui_last,row!=0u);
     else if (diag_details) {
@@ -316,27 +351,44 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.id = UI_PAGE_ID;
         c.kind = FX_UI_PAGE;
         if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
-        copy_str(c.label, sizeof(c.label), "Split prism");
+        copy_str(c.label, sizeof(c.label), "L06 MF PiP");
+#ifdef SP_MAIN
+        copy_str(c.text, sizeof(c.text), "L06 | requires ZFLUT L06 Mode 1");
+#else
         copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.17");
+#endif
     } else if (st == ST_UI_MODE) {
         c.id = UI_MODE_ID;
         c.parent = UI_PAGE_ID;
         c.kind = FX_UI_CHOICE;
-        c.option_count = ZF_SP_MODE_COUNT;
+        c.option_count = 7u;
         c.value = mode;
         if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
         copy_str(c.label, sizeof(c.label), "Screen mode");
-        copy_str(c.text, sizeof(c.text), "Replaces white box in MF on LCD and EVF");
-        copy_str(c.options[0], sizeof(c.options[0]), "Off");
-        copy_str(c.options[1], sizeof(c.options[1]), "MF Loupe Zoom");
-        copy_str(c.options[2], sizeof(c.options[2]), "MF Split Prism");
-        copy_str(c.options[3], sizeof(c.options[3]), "MF Loupe + Debug");
-        copy_str(c.options[4], sizeof(c.options[4]), "MF Split + Debug");
-    } else if (st==ST_UI_LOG || st==ST_SYNC_STATUS) {
+        copy_str(c.text, sizeof(c.text), "EXP: not recommended, 2x only");
+        copy_str(c.options[0],sizeof(c.options[0]),"Off");
+        copy_str(c.options[1],sizeof(c.options[1]),"MF PiP");
+        copy_str(c.options[2],sizeof(c.options[2]),"MF Small Patch");
+        copy_str(c.options[3],sizeof(c.options[3]),"MF Bubble");
+        copy_str(c.options[4],sizeof(c.options[4]),"MF Loupe Zoom");
+        copy_str(c.options[5],sizeof(c.options[5]),"Split EXP - not recommended");
+        copy_str(c.options[6],sizeof(c.options[6]),"Microprism EXP - not advised");
+    } else if (st==ST_SYNC_STATUS) {
+        c.id=UI_SD_LOG; c.parent=UI_PAGE_ID; c.kind=FX_UI_ACTION;
+        copy_str(c.label,FX_UI_TEXT,"L06 logs in LUT menu");
+        c.flags &= ~(uint32_t)FX_UI_ENABLED;
+    } else if (st==ST_UI_LOG) {
         c.id=UI_SD_LOG;
         c.parent=UI_PAGE_ID;
         c.kind=FX_UI_ACTION;
-        copy_str(c.label,FX_UI_TEXT,trace.state==LOG_ACTIVE ? "Stop SD log" : "Start SD log");
+#ifdef SP_LAB
+        static const char titles[][16]={"","Base log","Fast log","Detail log","Bubble log"};
+        copy_str(c.label,FX_UI_TEXT,trace.state==LOG_ACTIVE ? "Stop lab log" : titles[SP_LAB]);
+#elif defined(SP_ROUTE_PROBE)
+        copy_str(c.label,FX_UI_TEXT,trace.state==LOG_ACTIVE ? "Stop route log" : "Start route log");
+#else
+        copy_str(c.label,FX_UI_TEXT,trace.state==LOG_ACTIVE ? "Stop SD log" : "Start SD log Q47");
+#endif
         if (trace.error) copy_str(c.text,FX_UI_TEXT,"SD error");
         else if (trace.state==LOG_ACTIVE) trace_name(c.text);
         else copy_str(c.text,FX_UI_TEXT,trace.ending==2u ? "Limit saved" : trace.ending ? "Saved" : "Off");
@@ -354,7 +406,7 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.value = loupe_zoom;
         if (preflight_err) c.flags &= ~(uint32_t)FX_UI_ENABLED;
         copy_str(c.label, sizeof(c.label), "Loupe zoom");
-        copy_str(c.text, sizeof(c.text), "Center circle magnification");
+        copy_str(c.text, sizeof(c.text), "PiP, Patch, Bubble and Loupe");
         copy_str(c.options[0], sizeof(c.options[0]), "1.5x");
         copy_str(c.options[1], sizeof(c.options[1]), "2.0x");
         copy_str(c.options[2], sizeof(c.options[2]), "3.0x");
@@ -440,8 +492,7 @@ static __attribute__((noinline)) void begin_stop(uint64_t now) {
         if (trace.state!=LOG_FLUSH) trace.state=LOG_CLOSE;
         stage=ST_LOG_IO;return;
     }
-    if (rect_hook_armed && pa_rect) stage = ST_STOP_UNHOOK;
-    else if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
+    if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
     else if (mem_handle && shm_handle) stage = ST_STOP_FREE;
     else stage = ST_DISABLED;
 }
@@ -464,6 +515,49 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (taken != FX_OK) { stage = ST_DISABLED; return 0; }
         /* fx_sdk_take consumed this reply. Fall through to the submission
            switch on the next invocation to retry the same operation. */
+        if(stage==ST_CALL_TICK)
+            measure_pair(tick_started,(uint32_t)now,reply.result==FX_OK && !reply.value[0] && mode!=ZF_SP_MODE_OFF);
+        uint32_t duration=(uint32_t)now-transport_start;
+        if(stage==ST_LOG_IO || stage==ST_LOG_READ) {
+            transport_flags|=stage==ST_LOG_READ ? 64u : 128u;
+            log_ms+=duration;
+        } else if(stage==ST_EVENTS) {
+            transport_flags|=16u;
+            if(q27_direct) transport_flags|=32u;
+            poll_ms+=duration;
+        }
+        if(stage==ST_QUEUE27) {
+            queue_ms+=duration;
+            FxUiQueueInfo info={0};
+            if(reply.result==FX_OK && reply.bytes==sizeof(info))
+                for(uint32_t i=0;i<sizeof(info);i++) ((uint8_t *)&info)[i]=reply.data[i];
+            if(info.abi!=1u || info.bytes!=sizeof(info) || !info.capacity ||
+               info.count>info.capacity || info.pending_cancel>2u) {
+                transport_flags|=8u;
+                ++q27_fault;
+                q27_skip=32u;
+                stage=ST_EVENTS;
+            } else if(info.count || info.pending_cancel) {
+                transport_flags|=4u;
+                stage=ST_EVENTS;
+            } else {
+                uint32_t d=(uint32_t)now-q27_start;
+                transport_flags|=2u;
+                if(q27_count[1]<9999u && d<10000u) {
+                    q27_count[1]++;q27_sum[1]+=d;q27_long[1]+=d>=30u;
+                }
+                next_events_ms=now+EVENTS_PERIOD_MS;
+                stage=ST_IDLE;
+            }
+            if(stop_start){stop_start=0u;begin_stop(now);}
+            goto dispatch27;
+        }
+        if(stage==ST_EVENTS && q27_direct && reply.result==FX_EMPTY) {
+            uint32_t d=(uint32_t)now-q27_start;
+            if(q27_count[0]<9999u && d<10000u) {
+                q27_count[0]++;q27_sum[0]+=d;q27_long[0]+=d>=30u;
+            }
+        }
         if (reply.result == FX_BUSY) {
             if (stage==ST_LOG_READ || stage==ST_LOG_IO) {
                 if (++trace.busy>=3u) {
@@ -538,23 +632,13 @@ int fenestra_module_entry(const FxModuleServices *base) {
             uint64_t pa = 0u;
             if (ok && valid_dram_pa(reply.value[0], exp_pa, &pa) && pa == exp_pa) {
                 if (++probe_page < CAVE_PAGE_COUNT) stage = ST_PROBE_CAVE_R;
-                else stage = ST_PROBE_RECT_R;
+                else stage = ST_READ_RECT_ORIG;
             } else fail_preflight();
-            break;
-        }
-        case ST_PROBE_RECT_R:
-            if (ok && valid_dram_pa(reply.value[0], ZF_SP_RECT_DRAW_VA, &pa_rect)) stage = ST_PROBE_RECT_W;
-            else { pa_rect = 0u; fail_preflight(); }
-            break;
-        case ST_PROBE_RECT_W: {
-            uint64_t pa = 0u;
-            if (ok && valid_dram_pa(reply.value[0], pa_rect, &pa) && pa == pa_rect) stage = ST_READ_RECT_ORIG;
-            else { pa_rect = 0u; fail_preflight(); }
             break;
         }
         case ST_READ_RECT_ORIG: {
             uint32_t w = (uint32_t)reply.value[0];
-            if (ok && (w == ZF_SP_RECT_ORIG_INSN || w == calc_rect_branch_insn())) {
+            if (ok && w == ZF_SP_RECT_ORIG_INSN) {
                 sub_idx = 0u;
                 stage = ST_PREFLIGHT_PROBE;
             } else fail_preflight();
@@ -592,10 +676,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         case ST_UPLOAD_STUB:
             if (!ok) { fail_preflight(); break; }
             upload_off += CHUNK_BYTES;
-            if (upload_off >= ZF_SPLITPRISM_STUB_BYTES) stage = ST_PATCH_SHM_SLOT;
-            break;
-        case ST_PATCH_SHM_SLOT:
-            if (ok) stage = ST_CLEAN_STUB; else fail_preflight();
+            if (upload_off >= ZF_SPLITPRISM_STUB_BYTES) stage = ST_CLEAN_STUB;
             break;
         case ST_CLEAN_STUB:
             if (ok) stage = ST_SYNC_STUB; else fail_preflight();
@@ -610,20 +691,9 @@ int fenestra_module_entry(const FxModuleServices *base) {
         case ST_OPEN_STUB_FN:
             if (ok && reply.value[0]) {
                 stub_fn_handle = reply.value[0];
-                stage = ST_INSTALL_RECT_HOOK;
+                if(api->capabilities & FX_SDK_FILES){ prefs.op=P_BIND; stage=ST_PREF_IO; }
+                else {prefs.state=PS_ERROR;stage=ST_IDLE;}
             } else fail_preflight();
-            break;
-        case ST_INSTALL_RECT_HOOK:
-            if (ok) { rect_hook_armed = 1u; stage = ST_CLEAN_RECT_HOOK; }
-            else fail_preflight();
-            break;
-        case ST_CLEAN_RECT_HOOK:
-            if (ok) stage = ST_SYNC_RECT_HOOK; else fail_preflight();
-            break;
-        case ST_SYNC_RECT_HOOK:
-            if (!ok) fail_preflight();
-            else if (api->capabilities & FX_SDK_FILES) { prefs.op=P_BIND; stage=ST_PREF_IO; }
-            else { prefs.state=PS_ERROR; stage=ST_IDLE; }
             break;
         case ST_PREF_IO:
             pref_reply(&prefs,ok,reply.result==FX_EMPTY || (uint32_t)reply.value[3]==0x80000010u,
@@ -635,7 +705,8 @@ int fenestra_module_entry(const FxModuleServices *base) {
                     prefs=(SpPrefs){0}; prefs.op=P_BIND; break;
                 }
                 if (prefs.valid) {
-                    mode=prefs.last[5]; loupe_zoom=prefs.last[6]; sensitivity=prefs.last[7];
+                    mode=prefs.last[5];
+                    loupe_zoom=prefs.last[6]; sensitivity=prefs.last[7];
                     display=prefs.last[8]; peak=prefs.last[9]; position=prefs.last[10]; guard=prefs.last[11]; half_hide=prefs.last[12];
                 }
                 stage=ST_IDLE; /* Apply loaded preferences before menu setup. */
@@ -654,14 +725,14 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage = ST_UI_PAGE;
             break;
         case ST_UI_PAGE:   stage = ST_UI_MODE; break;
-        case ST_UI_MODE:   stage = ST_UI_LOG; break;
+        case ST_UI_MODE:   stage = ST_UI_HALF; break;
         case ST_UI_LOG:    stage = ST_UI_HALF; break;
         case ST_UI_HALF:   stage = ST_UI_ZOOM; break;
-        case ST_UI_ZOOM:   stage = ST_UI_SENS; break;
+        case ST_UI_ZOOM:   stage = ST_UI_DISPLAY; break;
         case ST_UI_SENS: stage = ST_UI_DISPLAY; break;
         case ST_UI_DISPLAY: stage = ST_UI_PEAK; break;
         case ST_UI_PEAK: stage = ST_UI_POSITION; break;
-        case ST_UI_POSITION: stage = ST_UI_CAL; break;
+        case ST_UI_POSITION: ui_done=1u; status_dirty=0u; stage=ST_IDLE; next_tick_ms=now; next_events_ms=now+100u; break;
         case ST_UI_CAL: stage = ST_UI_CLEAR; break;
         case ST_UI_CLEAR: stage = ST_UI_GUARD; break;
         case ST_UI_GUARD: stage = ST_UI_DIAG; break;
@@ -683,13 +754,10 @@ int fenestra_module_entry(const FxModuleServices *base) {
                 FxUiEvent ev;
                 for (uint32_t i = 0u; i < sizeof(ev); ++i) ((uint8_t *)&ev)[i] = reply.data[i];
                 trace_record(now,REC_INPUT,ev.event,ev.control,ev.value);
-                if (ev.event==FX_INPUT_ACTIVATE && ev.control==UI_SD_LOG) {
-                    if (trace.state==LOG_OFF) trace_start(now);
-                    else trace_finish(now,1u);
-                } else if (ev.event==FX_INPUT_CHANGE && ev.control==UI_HALF && ev.value<2u) {
+                if (ev.event==FX_INPUT_CHANGE && ev.control==UI_HALF && ev.value<2u) {
                     half_hide=ev.value;
                     cfg_dirty=1u;
-                } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < ZF_SP_MODE_COUNT && !preflight_err) {
+                } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID && ev.value < 7u && !preflight_err) {
                     mode = ev.value;
                     cfg_reset = 1u;
                     cfg_dirty = 1u;
@@ -749,10 +817,14 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage = ok && trace.state!=LOG_ACTIVE ? ST_CALL_TICK : ST_IDLE;
             break;
         case ST_CALL_TICK:
+#ifdef SP_LAB
+            if (lab_record) lab_last=tick_started;
+            if (lab_record || !ok || reply.value[0]==0xffu)
+#endif
             trace_record(now,ok && reply.value[0]!=0xffu ? REC_TICK : REC_ERROR,
                          (uint32_t)reply.result,(uint32_t)reply.value[0],(uint32_t)now-tick_started);
             tick_failed = !ok;
-            next_tick_ms = (mode == ZF_SP_MODE_OFF) ? (now + IDLE_PERIOD_MS) : now;
+            next_tick_ms = (mode == ZF_SP_MODE_OFF) ? (now + IDLE_PERIOD_MS) : now+5u;
             if (resume_ui) { stage = resume_ui; resume_ui = 0u; }
             else stage = status_dirty && ui_done ? ST_READ_STATUS : ST_IDLE;
             break;
@@ -761,7 +833,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage=ST_SYNC_STATUS;
             break;
         case ST_SYNC_STATUS:
-            diag_row=0u;stage=diag_missing ? ST_UI_DIAG : ST_SYNC_ROW;break;
+            status_dirty=0u;stage=ST_IDLE;break;
         case ST_SYNC_ROW:
             diag_row+=diag_row==0u ? 3u : 1u;
             if (diag_row<5u) break;
@@ -769,18 +841,6 @@ int fenestra_module_entry(const FxModuleServices *base) {
             stage=ST_IDLE;
             break;
 
-        case ST_STOP_UNHOOK:
-            rect_hook_armed = 0u;
-            stage = ST_STOP_UNHOOK_CLEAN;
-            break;
-        case ST_STOP_UNHOOK_CLEAN:
-            stage = ST_STOP_UNHOOK_SYNC;
-            break;
-        case ST_STOP_UNHOOK_SYNC:
-            if (stub_fn_handle && shm_va) stage = ST_STOP_HIDE;
-            else if (mem_handle && shm_handle) stage = ST_STOP_FREE;
-            else stage = ST_DISABLED;
-            break;
         case ST_STOP_HIDE:
             stage = (mem_handle && shm_handle) ? ST_STOP_FREE : ST_DISABLED;
             break;
@@ -795,6 +855,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (stop_start && !client.pending) { stop_start = 0u; begin_stop(now); }
     }
 
+dispatch27:
     if (stage == ST_DISABLED || client.pending) return 0;
 
     if (stage==ST_CALL_TICK && trace.state==LOG_ACTIVE && trace.count>=SP_TRACE_BATCH-1u)
@@ -822,7 +883,11 @@ int fenestra_module_entry(const FxModuleServices *base) {
                 prefs.slot=prefs.next; prefs.op=P_CREATE; stage=ST_PREF_IO;
             }
         } else if (now >= next_events_ms) {
-            stage = ST_EVENTS;
+            q27_start=(uint32_t)now;
+            uint32_t probe=(ui_caps&FX_UI_CAP_QUEUE) && !q27_skip;
+            q27_direct=!probe;
+            stage=probe ? ST_QUEUE27 : ST_EVENTS;
+            if(q27_skip) --q27_skip;
         } else if (!preflight_err && stub_fn_handle && now >= next_tick_ms) {
             stage = ST_CALL_TICK;
         } else if (status_dirty) {
@@ -832,6 +897,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         }
     }
 
+    transport_start=(uint32_t)now;
     switch (stage) {
     case ST_LOG_READ:
         (void)fx_sdk_memory_module(&client,api,mem_handle,shm_handle,SP_TRACE_OFF,
@@ -848,12 +914,10 @@ int fenestra_module_entry(const FxModuleServices *base) {
     case ST_PROBE_CAVE_W:
         (void)do_translate(api, pa_cave + ((uint64_t)probe_page << 12), FX_TRANSLATE_EL1_WRITE);
         break;
-    case ST_PROBE_RECT_R:    (void)do_translate(api, ZF_SP_RECT_DRAW_VA, FX_TRANSLATE_EL1_READ); break;
-    case ST_PROBE_RECT_W:    (void)do_translate(api, pa_rect, FX_TRANSLATE_EL1_WRITE); break;
     case ST_READ_RECT_ORIG:  (void)do_machine(api, FX_MACHINE_READ, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
     case ST_PREFLIGHT_PROBE: (void)do_translate(api, preflight_vas[sub_idx], FX_TRANSLATE_EL1_READ); break;
     case ST_PREFLIGHT_READ:  (void)do_machine(api, FX_MACHINE_READ, preflight_vas[sub_idx], 0u, 4u); break;
-    case ST_ALLOC_SHM:       (void)fx_sdk_memory_allocate(&client, api, mem_handle, ZF_SP_SHM_TOTAL_BYTES, 1u); break;
+    case ST_ALLOC_SHM:       (void)fx_sdk_memory_allocate(&client, api, mem_handle, 4096u, 1u); break;
     case ST_DECL_CAVE_TBL: {
         FxBindingInfo b = {
             .kind = FX_BIND_TABLE, .abi = FX_CALL_BYTES, .version = 1u,
@@ -872,12 +936,6 @@ int fenestra_module_entry(const FxModuleServices *base) {
                               zf_splitprism_stub + upload_off, n);
         break;
     }
-    case ST_PATCH_SHM_SLOT: {
-        uint64_t slot_val = shm_va;
-        (void)fx_sdk_platform(&client, api, FX_BIND_STORE, cave_tbl_handle, ZF_SP_SHM_SLOT_OFF, 8u,
-                              &slot_val, 8u);
-        break;
-    }
     case ST_CLEAN_STUB:      (void)do_machine(api, FX_MACHINE_CLEAN, pa_cave, 0u, ZF_SPLITPRISM_STUB_BYTES); break;
     case ST_SYNC_STUB:       (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_CAVE_VA, 0u, ZF_SPLITPRISM_STUB_BYTES); break;
     case ST_DECL_STUB_FN: {
@@ -890,11 +948,6 @@ int fenestra_module_entry(const FxModuleServices *base) {
         break;
     }
     case ST_OPEN_STUB_FN:    (void)fx_sdk_open(&client, api, "zf.c301.splitprism.fn", 1u); break;
-    case ST_INSTALL_RECT_HOOK:
-        (void)do_machine(api, FX_MACHINE_WRITE, pa_rect, (uint64_t)calc_rect_branch_insn(), 4u);
-        break;
-    case ST_CLEAN_RECT_HOOK: (void)do_machine(api, FX_MACHINE_CLEAN, pa_rect, 0u, 4u); break;
-    case ST_SYNC_RECT_HOOK:  (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
     case ST_UI_QUERY:        (void)fx_sdk_ui_query(&client, api, 0u); break;
     case ST_UI_PAGE:
     case ST_UI_MODE:
@@ -913,6 +966,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
     case ST_SYNC_STATUS:
     case ST_SYNC_ROW:
         (void)submit_ui(api,stage);break;
+    case ST_QUEUE27:         (void)fx_sdk_ui_queue(&client,api,0u);break;
     case ST_EVENTS:          (void)fx_sdk_events(&client, api); break;
     case ST_WRITE_CFG:
         (void)fx_sdk_memory_module(&client, api, mem_handle, shm_handle,
@@ -924,11 +978,6 @@ int fenestra_module_entry(const FxModuleServices *base) {
         (void)fx_sdk_memory_module(&client, api, mem_handle, shm_handle, ZF_SP_SHM_CTRL_OFF,
                                    &ctrl_snap, (uint32_t)sizeof(ctrl_snap), 1u);
         break;
-    case ST_STOP_UNHOOK:
-        (void)do_machine(api, FX_MACHINE_WRITE, pa_rect, (uint64_t)ZF_SP_RECT_ORIG_INSN, 4u);
-        break;
-    case ST_STOP_UNHOOK_CLEAN: (void)do_machine(api, FX_MACHINE_CLEAN, pa_rect, 0u, 4u); break;
-    case ST_STOP_UNHOOK_SYNC:  (void)do_machine(api, FX_MACHINE_INSTRUCTIONS, ZF_SP_RECT_DRAW_VA, 0u, 4u); break;
     case ST_STOP_HIDE:       (void)call_stub(api, ZF_SP_OP_HIDE); break;
     case ST_STOP_FREE:       (void)fx_sdk_memory_release(&client, api, mem_handle, shm_handle, 0u); break;
     default: break;

@@ -15,7 +15,7 @@ typedef struct {
 static inline void pref_name(char *name, uint32_t slot) {
     const char *hex = "0123456789abcdef";
     for (uint32_t i=0;i<4u;++i) {
-        name[i]="zflp"[i];
+        name[i]="zl05"[i];
         name[i+4u]=hex[(slot>>(12u-i*4u))&15u];
         name[i+8u]=".sel"[i];
     }
@@ -36,7 +36,8 @@ static inline void pref_encode(uint8_t *r, uint32_t mode, uint32_t zoom, uint32_
 }
 static inline int pref_valid(const uint8_t *r, uint32_t n) {
     return n==16u && r[0]=='Z' && r[1]=='F' && r[2]=='L' && r[3]=='P' && r[4]==1u &&
-        r[5]<5u && r[6]<4u && r[7]<3u && r[8]<3u && r[9]<3u &&
+        r[5]<7u &&
+        r[6]<4u && r[7]<3u && r[8]<3u && r[9]<3u &&
         r[10]<2u && r[11]<2u && r[12]<2u && r[15]==pref_check(r);
 }
 static inline int pref_same(const uint8_t *a,const uint8_t *b) {

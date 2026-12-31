@@ -62,7 +62,7 @@ static inline int sp_target_ready(SpTargetRecovery *r, uint32_t token, uint32_t 
     if (r->samples<4u) ++r->samples;
     /* Only after the live page, owner and target were revalidated.
        Require two buffer changes at rest and three during a press. */
-    unsigned delay=r->contact==0u ? 32u : r->contact==1u ? 80u : 120u;
+    unsigned delay=r->contact==0u ? 16u : r->contact==1u ? 80u : 120u;
     if (r->samples<(r->contact==0u ? 3u : 4u) || now-r->since<delay ||
         (r->attempt && now-r->attempt<1000u)) return 0;
     r->attempt=now ? now : 1u;
@@ -77,7 +77,7 @@ typedef struct {
     uint32_t open, streak, since, last_seq, last_seen;
 } SpBoxGate;
 
-static inline int sp_box_gate(SpBoxGate *g, uint32_t count, uint32_t seq, uint32_t now) {
+static __attribute__((noinline,unused)) int sp_box_gate(SpBoxGate *g, uint32_t count, uint32_t seq, uint32_t now) {
     int fresh = seq != g->last_seq && !(seq & 1u);
     g->last_seq = seq;
     int has = count > 0u && count <= 16u;
@@ -128,7 +128,7 @@ static inline int sp_idle_ready(const SpIdleView *v, uint64_t view, uint32_t now
     return view && v->view==view && v->changes>=3u && now-v->since>=1000u &&
            now-v->last<=250u && now-v->changed_at<=300u;
 }
-static inline int sp_idle_live(SpIdleView *v, uint64_t view, uint64_t source, uint32_t now) {
+static __attribute__((noinline,unused)) int sp_idle_live(SpIdleView *v, uint64_t view, uint64_t source, uint32_t now) {
     if (!source || !view || view != v->view || now-v->last > 250u) {
         v->view = source ? view : 0u;
         v->since = now;
