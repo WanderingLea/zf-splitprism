@@ -1,61 +1,86 @@
-# Zf Split Prism · 尼康 Zf 手动对焦放大镜
+# Zf Split Prism · 尼康 Z f 手动对焦辅助
 
-[English](README.md) · [下载 v7.17](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [构建与测试](BUILD.md)
+[English](README.md) · [L06 预发布版](https://github.com/WanderingLea/zf-splitprism/releases/tag/v8.0.0-beta.1) · [v7.17 正式版](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [自行构建](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0-beta.1/BUILD.md)
 
-尼康 Z f 的**手动对焦放大镜**。圆内放大局部细节，圆外保留完整构图，支持机背屏幕和电子取景器。
+> [!WARNING]
+> **v8.0.0-beta.1 · L06 是测试版。** 在我们实测的 Z f 上，放大区落后外围取景、快速移动时闪回的问题已经解决。**放大画质仍未解决**，精确判断细节时请使用尼康原厂放大。只在一台机身上验证过，尚不能保证其他环境同样稳定。
 
-**v7.17** 改善了临近合焦时的稳定性，退出原厂放大后圆环也能更快恢复。即使眼睛刚离开取景器、屏幕还没亮就按下回放键，返回拍摄时圆环也能重新出现。
+![MF PiP 在保留整体构图的同时放大枫叶，绿框表示合焦](docs/images/l06/pip.jpg)
 
-<img width="720" alt="Z f MF Loupe Zoom" src="https://github.com/user-attachments/assets/f1376ed0-e2f9-4fb0-881c-930b74af6f19" />
+## 先确认你适合哪个版本
 
-## 快速上手
+- **已经具备兼容的 3D LUT 和 Fenestra 环境**，可试用 [L06 双文件包](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/L06-SD.zip)。本次实测环境为 Nikon Z f C 3.01、定制 03.01.02 / [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5)、Fenestra 卡载模块及 3D LUT ABI v3 加载器。仅看机身版本号无法确认兼容。
+- **只有兼容的 Fenestra 环境**，想继续用单文件方案，请看 [v7.17 安装说明及已知问题](https://github.com/WanderingLea/zf-splitprism/blob/57c6cd73b03ac1b61e21ccc382781fa0af34e0be/README.zh-CN.md)。该版仍有放大滞后、闪烁和遮挡原厂提示的可能。
+- **原厂系统或不清楚底包版本**，请先停在这里。复制两个文件不能安装底包。本项目不提供机身固件、刷写工具或商业 LUT。请先查阅 [3D LUT 上游说明](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 和自己的环境记录。
 
-将机身切到 **MF**，在 **Split prism** 中选择 **MF Loupe Zoom**。建议从 **2.0×**、**Normal** 峰值和 **Follow** 跟随模式开始。
+## 为什么能跟上取景画面
 
-- **位置**　点按屏幕、使用触控 Fn 或十字键移动对焦点，按 OK 回中。选择 **Fixed center** 可固定居中。
-- **对焦辅助**　可选 1.5×、2×、3×、4×。峰值只显示在圆内，机身报告合焦时内圈变绿。
-- **显示**　可选仅屏幕、仅取景器或两者。原厂放大时圆环自动隐藏。开启 **Half hide** 后，半按快门也会隐藏圆环，默认关闭。
-- **设置**　偏好自动保存在存储卡上。建议将 **Box guard** 保持在 Auto。裂像和微棱模拟为实验模式。
+v7.17 取出局部画面，单独绘制并提交到界面图层。快速移动时，外围画面可能已经前进，放大区还显示着上一帧。
 
-## 已知问题
+L06 基于 [nikon-zf-3dlut V8.7.4](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 做了配套修改。Fenestra 端的 `zf-splitprism.wlm` 读取手动对焦状态、对焦点和合焦提示，把位置、倍率及预设传给 `ZFLUT.BIN`。后者直接在已调色、尚未送显的取景帧上放大局部并绘制峰值，外围和放大区一起送显。原厂对焦点仍可能显示在放大区上方。
 
-1. 圆环偶尔会闪烁或消失。
-2. 圆内放大画质仍远低于机身原厂取景放大。精确判断焦点时建议使用原厂放大。
-3. 对焦圆环可能遮挡机身原生 UI。在电子取景器内，圆环会盖住拍摄前要求伸出镜头的提示窗口；移动到相应位置时，还可能遮挡屏幕上的测距窗、电子水平仪（虚拟地平线）等其他界面元素。
+这解决了实测中两块画面的相对延迟。放大的素材仍是取景画面，增加倍率不会带来原厂高清放大的细节。下方示例展示样式，无法用静态图片衡量延迟。
 
-   <img width="720" alt="电子取景器内的对焦圆环遮挡镜头伸出提示窗口" src="docs/images/loupe-ui-occlusion.jpg" />
+## 在已有兼容环境中安装
 
-## 实测环境
+1. 下载 [L06-SD.zip](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/L06-SD.zip) 和 [SHA256SUMS](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/SHA256SUMS)，核对压缩包。等卡灯熄灭、机身完全关机后取卡。先把旧版两个文件、配置和重要照片备份到电脑。
+2. 解压到卡根目录，目录结构如下。两个文件必须来自同一包。配套 BIN 会替换原来的 3D LUT 插件，普通上游 BIN 缺少 L06 控制接口。保留 `LUT/ZFLUT.CFG`、自己的 LUT 和照片，移走重复的旧 WLM。
 
-机身为一台尼康 Z f，固件 **C 3.01**，使用启用了 Fenestra 存储卡模块的 [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5) 定制构建。
+```text
+LUT/ZFLUT.BIN
+FENESTRA/zf-splitprism.wlm
+```
 
-| 镜头 | 从镜头到机身的连接方式 | 电子触点 |
-| --- | --- | --- |
-| [尼克尔 Z 24-70mm f/4 S](https://imaging.nikon.com/imaging/lineup/lens/z-mount/z_24-70mmf4s/index.html)（S-Line，常简称 Z 24-70/4 S） | 尼康原厂 Z 卡口镜头，直接安装 | 有，镜头与机身可通信 |
-| [珠江 58mm F2](https://www.chinesecamera.com/lens/%E7%8F%A0%E6%B1%9F-58mm-f2/)（珠江 58/F2 标头） | 两层转接环依次为美能达 MD 转徕卡 M、徕卡 M 转尼康 Z | 镜头和两个转接环均无电子触点 |
+3. 开机，在 3D LUT 菜单选择自己的有效 `.cube`，强度大于零，实时取景选择 **Mode 1**。此模式也会给成片调色。请遵守[上游拍摄提示](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4)，避免连续快速按快门。
+4. 在 Fenestra / WonderLantern 启用模块，进入 **L06 MF PiP → Screen mode**。新安装默认 Off，升级自 L05 会沿用原设置。使用彩色照片模式、MF，先试 **MF PiP · 2× · Follow**。若没有放大区，检查双文件版本、Mode 1、强度和 MF，并退出原厂放大。
+5. 选择 Follow 后，触摸或使用方向键移动机身对焦点，放大区随之移动。也可选 Fixed center。前四种预设支持 1.5×、2×、3×、4× 和局部峰值。绿色边框表示机身报告合焦。
 
-## 兼容性与安装
+**停用和回退**　选择 Off 只关闭辅助显示。要完整回退，禁用模块，关机后恢复备份的两个文件，原先没有的组件则移出卡。若黑屏、冻结或重启，停止测试，等完全关机后处理卡，不必为导出日志反复复现。非官方软件可能造成死机、数据丢失或相机故障。
 
-发布包绑定对应运行环境。其他构建、固件版本及机型未经验证。
+## 六种预设
 
-**本项目属于非官方实验性软件。** 模块依赖特定固件的原生代码，并在运行时修改内存中的绘制行为。若不兼容，可能导致死机、数据丢失或相机故障。使用前请备份数据并了解当前环境的恢复方法。仓库不含相机固件和刷写工具。
+使用同一张枫叶照片，在电脑上运行 L06 实际 ARM64 绘制代码，输入为 1024 × 682 的 NV12 画面，倍率为 2×。合焦和离焦量为模拟输入，未叠加原厂界面或额外调色。点击图片可查看大图。
 
-1. 已有兼容环境的用户可下载 [zf-splitprism.wlm](https://github.com/WanderingLea/zf-splitprism/releases/download/v7.17/zf-splitprism.wlm)，对照 [SHA256SUMS](https://github.com/WanderingLea/zf-splitprism/releases/download/v7.17/SHA256SUMS) 校验文件。
-2. 相机关机后，将模块放到 SD 卡的 `FENESTRA/zf-splitprism.wlm`，卡内只保留一份该模块。
-3. 在 Fenestra / WonderLantern 菜单中启用模块，打开 **Split prism**，选择 **MF Loupe Zoom**，将机身切至 MF 手动对焦。
-4. 暂停使用时将 **Screen mode** 设为 **Off**。如需移除，请先禁用模块，关机后再从卡上移除文件。
+### MF PiP · 矩形画中画
 
-## 可选诊断
+页首的绿色矩形展示大窗口。看清局部的同时保留四周构图。
 
-选择 **Start SD log**，复现问题后选择 **Stop SD log**，等到显示 **Saved** 再关机。可用 [read_trace.py](tools/read_trace.py) 读取卡上 `FENESTRA/` 中的日志，详见 [BUILD.md](BUILD.md)。
+### MF Small Patch · 无框小窗
+
+看左上方那片独立的橙色枫叶。平时没有边框，收到合焦信号后才出现绿框。
+
+![MF Small Patch](docs/images/l06/patch.jpg)
+
+同一位置的局部对照，左侧为原图，右侧为 2× 小窗和红色峰值。
+
+![橙色枫叶局部对照](docs/images/l06/patch-detail.jpg)
+
+| MF Bubble | MF Loupe Zoom |
+| --- | --- |
+| ![MF Bubble](docs/images/l06/bubble.jpg) | ![MF Loupe Zoom](docs/images/l06/loupe.jpg) |
+| 大圆放大，开启局部峰值。 | 中心放大，透明双环保留外围细节。 |
+
+**实验性预设，暂不推荐日常使用。** 这两种预设固定为 2×，依赖机身离焦数据，信号波动可能造成提示跳动。
+
+| Split EXP | Microprism EXP |
+| --- | --- |
+| ![Split EXP](docs/images/l06/split.jpg) | ![Microprism EXP](docs/images/l06/micro.jpg) |
+| 观察斜枝在中心水平线两侧的错位。 | 根据离焦量模拟微棱纹理。 |
+
+## 日志与源码
+
+正常运行时可在 3D LUT 菜单导出状态日志，等保存完成。保留 `LUT/ZFL06.LOG` 和 `ZFLUT.LOG`，后者也可能位于卡根目录。用 [解码脚本](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0-beta.1/tools/read_l06.py) 读取电脑上的日志副本。反馈时请注明 LCD 或 EVF、镜头、预设、倍率与操作顺序。分享前检查日志中的个人信息。
+
+[控制端源码](https://github.com/WanderingLea/zf-splitprism/tree/v8.0.0-beta.1) · [修改版 3D LUT 对应源码](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/L06-LUT-source.zip) · [构建说明](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0-beta.1/BUILD.md)
 
 ## 贡献者
 
-- [WanderingLea](https://github.com/WanderingLea) 负责设计、开发和机身实测。
-- Codex（OpenAI 编程助手）参与代码实现、调试和主机测试。
+- [WanderingLea](https://github.com/WanderingLea) · 设计、开发与实机测试
+- Google Gemini · AI 辅助开发
+- OpenAI Codex · 代码实现、调试与电脑端验证
 
 ## 致谢与许可
 
-基于 [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra) 构建，适用于 [QHXWL/zf-mods](https://github.com/QHXWL/zf-mods) 环境。本项目独立开发，未获尼康或上游项目官方背书。
+感谢 [nikon-zf-3dlut](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4)、[zf-mods](https://github.com/QHXWL/zf-mods) 和 [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra)。这是独立的社区预发布版，未获尼康或上游项目官方背书。
 
-源码和模块按 [CC BY-NC-SA 4.0](LICENSE) 公开，含非商业使用限制。详见[来源与上游许可说明](NOTICE.md)。
+Split Prism 控制端沿用 [CC BY-NC-SA 4.0](LICENSE)，详见[署名与上游许可](NOTICE.md)。配套修改版 ZFLUT.BIN 及其源码按 GPL-3.0-only 分发，许可及署名随对应源码提供。
