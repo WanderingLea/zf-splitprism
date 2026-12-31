@@ -3,9 +3,13 @@
 [简体中文](README.zh-CN.md) · [Download v8.0.0 · L06](https://github.com/WanderingLea/zf-splitprism/releases/tag/v8.0.0) · [Standalone v7.17](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [Installation](#installation) · [Build from source](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0/BUILD.md)
 
 > [!WARNING]
-> **v8.0.0 · L06 release** On our Nikon Z f, the magnified area now keeps up with the surrounding view. The visible lag and jumps back to earlier frames during fast pans are resolved on that body. **Magnified image quality remains an open issue.** Use Nikon’s native zoom for fine detail. We have tested one camera.
+> **In v8.0.0, you must keep 3D LUT enabled while using the magnifier.** Installing the plugin alone is not enough. Turning 3D LUT off or setting its strength to 0% hides the magnifier in every preset.
+>
+> In **Photo shooting menu → 3D LUT**, select a LUT, set strength above 0% and choose **3D-LV + 3D Still**. This also applies the LUT to your photos. We plan to explore how to keep the magnifier working with 3D LUT turned off.
 
-**First install?** You need both [3D LUT](${load("up")}) and Fenestra on your camera. [See where to copy each file and which settings to choose.](#installation)
+**v8.0.0 · L06 release** On our Nikon Z f, the magnified area now keeps up with the surrounding view. The visible lag and jumps back to earlier frames during fast pans are resolved on that body. **Magnified image quality remains an open issue.** Use Nikon’s native zoom for fine detail. We have tested one camera.
+
+**First install?** You need both [3D LUT](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) and Fenestra on your camera. [See where to copy each file and which settings to choose.](#installation)
 
 ## Six presets
 

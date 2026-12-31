@@ -3,9 +3,13 @@
 [English](README.md) · [下载 v8.0.0 · L06](https://github.com/WanderingLea/zf-splitprism/releases/tag/v8.0.0) · [v7.17 独立版](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [安装步骤](#怎么安装) · [自行构建](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0/BUILD.md)
 
 > [!WARNING]
-> **v8.0.0 · L06 正式版。** 在我们实测的 Z f 上，放大区落后外围取景、快速移动时闪回的问题已经解决。**放大画质仍未解决**，精确判断细节时请使用尼康原厂放大。只在一台机身上验证过，尚不能保证其他环境同样稳定。
+> **v8.0.0 使用放大功能时，必须一直开启 3D LUT。** 只装好插件还不够。关闭 3D LUT 或把强度调到 0%，所有预设的放大区都会消失。
+>
+> 请在 **照片拍摄菜单 → 3D LUT** 里选中一款 LUT，把强度调到 0% 以上，模式选 **实时3D+真3D**。这个模式也会给拍出来的照片调色。我们接下来会尝试让放大功能在关闭 3D LUT 时也能使用。
 
-**第一次安装？** 请先确认相机已经装好 [3D LUT](${load("up")}) 和 Fenestra，再看[文件怎么放、相机怎么设](#怎么安装)。
+**v8.0.0 · L06 正式版。** 在我们实测的 Z f 上，放大区落后外围取景、快速移动时闪回的问题已经解决。**放大画质仍未解决**，精确判断细节时请使用尼康原厂放大。只在一台机身上验证过，尚不能保证其他环境同样稳定。
+
+**第一次安装？** 请先确认相机已经装好 [3D LUT](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 和 Fenestra，再看[文件怎么放、相机怎么设](#怎么安装)。
 
 ## 六种预设
 
