@@ -7,6 +7,11 @@
 
 ![MF PiP 在保留整体构图的同时放大枫叶，绿框表示合焦](docs/images/l06/pip.jpg)
 
+## L06 已知问题
+
+- **65:24（36 × 13）下所有放大预设都会失效。** 在 zf-mods 提供的「更多图像区域」中选择这个比例后，即使已选中预设，局部放大区也会完全消失。此现象已经实机观察到，本版尚未修复。其他扩展比例是否受影响仍待确认。
+- 放大画质仍低于原厂放大，原厂对焦框可能覆盖放大区。裂像和微棱仍属实验功能。
+
 ## 先确认你适合哪个版本
 
 - **已经具备兼容的 3D LUT 和 Fenestra 环境**，可试用 [L06 双文件包](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/L06-SD.zip)。本次实测环境为 Nikon Z f C 3.01、定制 03.01.02 / [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5)、Fenestra 卡载模块及 3D LUT ABI v3 加载器。仅看机身版本号无法确认兼容。
