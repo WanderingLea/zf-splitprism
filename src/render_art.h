@@ -79,6 +79,24 @@ static __attribute__((noinline)) uint32_t sp_edge_energy(
     return energy > 255u ? 255u : energy;
 }
 
+#if SP_LAB == 3
+/* Catmull-Rom interpolation in Q4, bounded by the active pair. */
+static int sp_curve(int a,int b,int c,int d,int f) {
+    int delta=(c-a)*256+f*((2*a-5*b+4*c-d)*16+f*(3*(b-c)+d-a));
+    int v=b+((f*delta+4096)>>13);
+    int lo=b<c?b:c, hi=b<c?c:b;
+    return v<lo?lo:v>hi?hi:v;
+}
+static __attribute__((noinline)) int sp_detail_y(const uint8_t *p,int fx,int fy) {
+    int row[4];
+    for(int i=0;i<4;i++){
+        const uint8_t *q=p+(i-1)*(int)ZF_SP_LV_CROP_W;
+        row[i]=sp_curve(q[-1],q[0],q[1],q[2],fx);
+    }
+    return sp_curve(row[0],row[1],row[2],row[3],fy);
+}
+#endif
+
 /* 2D bilinear subpixel sample from NV12 crop (Q4 x & y -> crisp, stair-step-free optical zoom!) */
 static inline void sp_sample_nv12(const uint8_t *lv_y, const uint8_t *lv_uv,
                                         int32_t sx_q4, int32_t sy_q4,
@@ -96,6 +114,10 @@ static inline void sp_sample_nv12(const uint8_t *lv_y, const uint8_t *lv_uv,
     int32_t wy1 = (int32_t)r1[x0] * (16 - fx) + (int32_t)r1[x0 + 1] * fx;
     int32_t vy = (wy0 * (16 - fy) + wy1 * fy + 128) >> 8;
 
+#if SP_LAB == 3
+    if(x0>0 && y0>0 && x0+2<(int)ZF_SP_LV_CROP_W && y0+2<(int)ZF_SP_LV_CROP_H)
+        vy=sp_detail_y(r0+x0,fx,fy);
+#endif
     const uint8_t *uvrow = lv_uv + ((uint32_t)y0 >> 1) * ZF_SP_LV_CROP_W;
     int32_t u0_idx = x0 & ~1;
     int32_t vu = (int32_t)uvrow[u0_idx] - 128;
@@ -104,6 +126,25 @@ static inline void sp_sample_nv12(const uint8_t *lv_y, const uint8_t *lv_uv,
     *out_r = sp_clamp8(vy + ((359 * vv + 128) >> 8));
     *out_g = sp_clamp8(vy - ((88 * vu + 183 * vv + 128) >> 8));
     *out_b = sp_clamp8(vy + ((454 * vu + 128) >> 8));
+}
+
+/* The high color byte caps opacity. Pack the radius and slope into
+ * one argument so every etched edge shares the same falloff calculation. */
+static __attribute__((noinline)) uint32_t sp_rim(uint32_t px, int d, uint32_t curve, uint32_t color) {
+    int width=(int)(curve>>8);
+    if (d>=width) return px;
+    uint32_t alpha=(width-d)*(curve&255u), cap=color>>24;
+    return sp_blend_over(px,color&255u,(color>>8)&255u,(color>>16)&255u,alpha>cap?cap:alpha);
+}
+#define SP_RIM(d,w,k,r,g,b,a) sp_rim(px,d,((w)<<8)|(k),sp_rgba(r,g,b,a))
+
+static __attribute__((noinline)) uint32_t sp_outer_ring(int32_t r_q4) {
+    uint32_t px=0;
+    const int32_t R_12MM=77*16;
+    int32_t d = sp_iabs(r_q4 - R_12MM);
+    px = SP_RIM(d,22,3,228,230,232,55);
+    px = SP_RIM(d,13,15,16,18,20,175);
+    return px;
 }
 
 /* Neutral loupe rim. Reuse only if the previous render into this
@@ -117,9 +158,31 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
     const int32_t W = (int32_t)ZF_SP_RETICLE_W;
     const int32_t H = (int32_t)ZF_SP_RETICLE_H;
     const int32_t cx2 = W - 1, cy2 = H - 1;
+#if SP_LAB == 4
+    /* A single glass disc with no split, extra rings or texture. */
+    (void)reuse_rings;
+    for(int y=0;y<H;y++) for(int x=0;x<W;x++){
+        int dx=2*x-cx2,dy=2*y-cy2,d2=dx*dx+dy*dy;
+        uint32_t pixel=0;
+        if(d2<152*152 && lv_y && lv_uv){
+            uint32_t r,g,b;
+            int sx=lv_cx*16+((dx*step_q8)>>5),sy=lv_cy*16+((dy*step_q8)>>5);
+            sp_sample_nv12(lv_y,lv_uv,sx,sy,&r,&g,&b);
+            pixel=sp_rgba(r,g,b,255);
+            if(peak && sx>=16 && sy>=16 && sx<159*16 && sy<127*16){
+                const uint8_t *q=lv_y+(sy>>4)*160+(sx>>4);
+                if(sp_iabs(q[1]-q[-1])+sp_iabs(q[160]-q[-160])>=(peak==2?36:68))
+                    pixel=sp_blend_over(pixel,255,45,20,180);
+            }
+        } else if(d2>=152*152 && d2<156*156){
+            pixel=green?sp_rgba(42,244,96,245):sp_rgba(32,32,32,200);
+        }
+        rgba[y*W+x]=pixel;
+    }
+    return;
+#endif
     const int32_t R_LOUPE = 42 * 16;   /* Generous optical magnifier lens circle (diam 84 px) */
     const int32_t R_MID   = 56 * 16;   /* Classic K2 middle etched ring (completely clear glass inside!) */
-    const int32_t R_12MM  = 77 * 16;   /* Iconic Nikon FM2/F3 12mm laser-etched matte ring */
 
     const int has_lv = (lv_y != 0 && lv_uv != 0);
     const int32_t lv_cx_q4 = lv_cx << 4;
@@ -127,7 +190,12 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
 
     /* Only the inner disc changes between loupe frames. The rings are
        kept in our own RGBA image, never accumulated on the GUI surface. */
-    int32_t inset = reuse_rings ? 36 : 0;
+#ifdef SP_MAIN
+    const int bubble=(reuse_rings&2u)!=0;
+#else
+    const int bubble=0;
+#endif
+    int32_t inset = reuse_rings==1u ? 36 : 0;
     for (int32_t y = inset; y < H - inset; ++y) {
         const int32_t dy2 = 2 * y - cy2;
         const int32_t abs_dy = sp_iabs(dy2 * 8);
@@ -140,15 +208,24 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
             const uint32_t r2_sq = (uint32_t)(dx2 * dx2 + dy2_sq);
 
             /* Fast reject outside outer 12mm ring AND empty clear glass gaps (44<r<54 and 58<r<75) */
-            if (r2_sq > 25000u ||
+            /* Edge coverage in squared diameter units. In each one-pixel
+               transition, linearise r*r around the ideal boundary. */
+            uint32_t rim=green ? sp_rgba(42,244,96,245) : sp_rgba(32,32,32,200);
+            if (bubble && r2_sq>=153u*153u) {
+                uint32_t a=r2_sq>=157u*157u ? 0u : r2_sq<=155u*155u ? 256u :
+                    (157u*157u-r2_sq)*256u/624u;
+                row[x]=a ? (rim&0xffffffu)|(((rim>>24)*a>>8)<<24) : 0;
+                continue;
+            }
+            if (!bubble && (r2_sq > 25000u ||
                 (r2_sq > 7744u && r2_sq < 11664u) ||
-                (r2_sq > 13456u && r2_sq < 22500u)) {
+                (r2_sq > 13456u && r2_sq < 22500u))) {
                 row[x] = 0u;
                 continue;
             }
 
             /* === FAST PATH: Strictly inside optical magnifier circle (r < 40, r2_sq < 6400) === */
-            if (r2_sq < 6400u) {
+            if (bubble || r2_sq < 6400u) {
                 uint32_t px = 0u;
                 if (has_lv) {
                     int32_t sx_q4 = lv_cx_q4 + ((dx2 * step_q8) >> 5);
@@ -166,8 +243,14 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
                             px = sp_blend_over(px, 255u, 45u, 20u, 180u);
                     }
                 }
+                if (bubble && r2_sq>151u*151u) {
+                    uint32_t f=(r2_sq-151u*151u)*256u/608u;
+                    uint32_t rb=0xff00ffu, inv=256u-f;
+                    px=((((px&rb)*inv+(rim&rb)*f)>>8)&rb) |
+                       ((((px>>8)&rb)*inv+((rim>>8)&rb)*f)&~rb);
+                }
                 /* Tiny K2 horizon ticks ONLY near outer rim (32 < |dx| < 40) so center stays 100% clear! */
-                if (abs_dy < 12 && r2_sq > 4096u) {
+                if (!bubble && abs_dy < 12 && r2_sq > 4096u) {
                     uint32_t a_tick = (uint32_t)(12 - abs_dy) * 12u;
                     px = sp_blend_over(px, 16u, 18u, 22u, a_tick > 140u ? 140u : a_tick);
                 }
@@ -192,14 +275,8 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
                     }
                 }
                 int32_t d = sp_iabs(r_q4 - R_LOUPE);
-                if (d < 22) {
-                    uint32_t a_hi = (uint32_t)(22 - d) * 4u;
-                    px = sp_blend_over(px, 232u, 234u, 236u, a_hi > 70u ? 70u : a_hi);
-                }
-                if (d < 15) {
-                    uint32_t a_rim = (uint32_t)(15 - d) * 14u;
-                    px = sp_blend_over(px, 12u, 14u, 18u, a_rim > 195u ? 195u : a_rim);
-                }
+                px = SP_RIM(d,22,4,232,234,236,70);
+                px = SP_RIM(d,15,14,12,14,18,195);
                 /* The inner rim is regenerated even with cached outer rings. */
                 if (green && d<19) {
                     uint32_t alpha=(uint32_t)(19-d)*22u;
@@ -212,27 +289,13 @@ static __attribute__((noinline)) void sp_render_k2_loupe(
             if (r2_sq <= 13456u) {
                 /* Neutral rim. The stock rangefinder can toggle near focus. */
                 int32_t d = sp_iabs(r_q4 - R_MID);
-                if (d < 16) {
-                    uint32_t a = (uint32_t)(16 - d) * 10u;
-                    px = sp_blend_over(px, 16u, 18u, 22u, a > 150u ? 150u : a);
-                }
+                px = SP_RIM(d,16,10,16,18,22,150);
                 row[x] = px;
                 continue;
             }
 
             /* Outer 12mm laser-etched matte black metering ring (R_12MM = 77 px) */
-            {
-                int32_t d = sp_iabs(r_q4 - R_12MM);
-                if (d < 22) {
-                    uint32_t a_hi = (uint32_t)(22 - d) * 3u;
-                    px = sp_blend_over(px, 228u, 230u, 232u, a_hi > 55u ? 55u : a_hi);
-                }
-                if (d < 13) {
-                    uint32_t a_etch = (uint32_t)(13 - d) * 15u;
-                    px = sp_blend_over(px, 16u, 18u, 20u, a_etch > 175u ? 175u : a_etch);
-                }
-                row[x] = px;
-            }
+            row[x] = sp_outer_ring(r_q4);
         }
     }
 }
@@ -256,7 +319,6 @@ static __attribute__((noinline)) void sp_render_k2_screen(
 
     const int32_t R_SPLIT = 32 * 16;
     const int32_t R_MICRO = 52 * 16;
-    const int32_t R_12MM  = 77 * 16;
 
     /* Microprism is 100% TRANSPARENT when in focus or blur_level <= 24! */
     int32_t prism_d = (!in_focus && blur_level > 24u) ? (int32_t)(((blur_level - 20u) * 5u + 117u) / 235u) : 0;
@@ -314,8 +376,9 @@ static __attribute__((noinline)) void sp_render_k2_screen(
                     int32_t v = (x - y + 512) & 3;
                     int32_t facet_bright = ((u < 2) ^ (v < 2));
                     int32_t ox = (u < 2) ? prism_d : -prism_d;
-                    int32_t oy = (v < 2) ? prism_d : -prism_d;
-                    if (facet_bright) { int32_t t = ox; ox = -oy; oy = t; }
+                    /* Equal signs already give oy=ox. For opposite signs the
+                     * original rotation (-oy,ox) also gives (ox,ox). */
+                    int32_t oy = ox;
                     int32_t sx_q4 = lv_cx_q4 + ((dx2 * step_q8) >> 5) + (ox * 16);
                     uint32_t r, g, b;
                     sp_sample_nv12(lv_y, lv_uv, sx_q4, sy_q4 + (oy * 16), &r, &g, &b);
@@ -352,10 +415,7 @@ static __attribute__((noinline)) void sp_render_k2_screen(
                     int32_t cov = r_q4 - (R_SPLIT - 8);
                     uint32_t mask = cov >= 16 ? 255u : (cov <= 0 ? 0u : (uint32_t)cov * 16u);
                     if (mask > 0u) {
-                        int32_t u = (x + y) & 3, v = (x - y + 512) & 3;
-                        int32_t fb = ((u < 2) ^ (v < 2));
-                        int32_t ox = (u < 2) ? prism_d : -prism_d, oy = (v < 2) ? prism_d : -prism_d;
-                        if (fb) { int32_t t = ox; ox = -oy; oy = t; }
+                        int32_t ox = ((x + y) & 2) ? -prism_d : prism_d, oy = ox;
                         int32_t sx_q4 = lv_cx_q4 + ((dx2 * step_q8) >> 5) + (ox * 16);
                         uint32_t r, g, b;
                         sp_sample_nv12(lv_y, lv_uv, sx_q4, sy_q4 + (oy * 16), &r, &g, &b);
@@ -363,10 +423,7 @@ static __attribute__((noinline)) void sp_render_k2_screen(
                     }
                 }
                 int32_t d = sp_iabs(r_q4 - R_SPLIT);
-                if (d < 18) {
-                    uint32_t a = (uint32_t)(18 - d) * 11u;
-                    px = sp_blend_over(px, 12u, 14u, 18u, a > 180u ? 180u : a);
-                }
+                px = SP_RIM(d,18,11,12,14,18,180);
                 row[x] = px;
                 continue;
             }
@@ -376,10 +433,7 @@ static __attribute__((noinline)) void sp_render_k2_screen(
                     int32_t cov = (R_MICRO + 8) - r_q4;
                     uint32_t mask = cov >= 16 ? 255u : (cov <= 0 ? 0u : (uint32_t)cov * 16u);
                     if (mask > 0u) {
-                        int32_t u = (x + y) & 3, v = (x - y + 512) & 3;
-                        int32_t fb = ((u < 2) ^ (v < 2));
-                        int32_t ox = (u < 2) ? prism_d : -prism_d, oy = (v < 2) ? prism_d : -prism_d;
-                        if (fb) { int32_t t = ox; ox = -oy; oy = t; }
+                        int32_t ox = ((x + y) & 2) ? -prism_d : prism_d, oy = ox;
                         int32_t sx_q4 = lv_cx_q4 + ((dx2 * step_q8) >> 5) + (ox * 16);
                         uint32_t r, g, b;
                         sp_sample_nv12(lv_y, lv_uv, sx_q4, sy_q4 + (oy * 16), &r, &g, &b);
@@ -388,46 +442,35 @@ static __attribute__((noinline)) void sp_render_k2_screen(
                 }
                 int32_t d = sp_iabs(r_q4 - R_MICRO);
                 if (in_focus) {
-                    if (d < 22) {
-                        uint32_t a_dark = (uint32_t)(22 - d) * 7u;
-                        px = sp_blend_over(px, 8u, 20u, 12u, a_dark > 130u ? 130u : a_dark);
-                    }
-                    if (d < 13) {
-                        uint32_t a_grn = (uint32_t)(13 - d) * 19u;
-                        px = sp_blend_over(px, 64u, 242u, 128u, a_grn > 235u ? 235u : a_grn);
-                    }
-                } else if (d < 18) {
-                    uint32_t a = (uint32_t)(18 - d) * 10u;
-                    px = sp_blend_over(px, 16u, 18u, 22u, a > 165u ? 165u : a);
-                }
+                    px = SP_RIM(d,22,7,8,20,12,130);
+                    px = SP_RIM(d,13,19,64,242,128,235);
+                } else px = SP_RIM(d,18,10,16,18,22,165);
                 row[x] = px;
                 continue;
             }
 
-            {
-                int32_t d = sp_iabs(r_q4 - R_12MM);
-                if (d < 22) {
-                    uint32_t a_hi = (uint32_t)(22 - d) * 3u;
-                    px = sp_blend_over(px, 228u, 230u, 232u, a_hi > 55u ? 55u : a_hi);
-                }
-                if (d < 13) {
-                    uint32_t a_etch = (uint32_t)(13 - d) * 15u;
-                    px = sp_blend_over(px, 16u, 18u, 20u, a_etch > 175u ? 175u : a_etch);
-                }
-                row[x] = px;
-            }
+            row[x] = sp_outer_ring(r_q4);
         }
     }
 }
 
+#undef SP_RIM
+
 /* Flat relocation-free 5x7 uppercase/digits/symbols bitmap font for telemetry HUD */
 static inline uint8_t sp_font_row(char c, uint32_t r) {
-    static const uint8_t glyphs[38 * 7] = {
+    static const uint8_t glyphs[] = {
         0x0e,0x11,0x13,0x15,0x19,0x11,0x0e,  0x04,0x0c,0x04,0x04,0x04,0x04,0x0e,
         0x0e,0x11,0x01,0x06,0x08,0x10,0x1f,  0x1e,0x01,0x01,0x0e,0x01,0x01,0x1e,
         0x02,0x06,0x0a,0x12,0x1f,0x02,0x02,  0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e,
         0x06,0x08,0x10,0x1e,0x11,0x11,0x0e,  0x1f,0x01,0x02,0x04,0x08,0x08,0x08,
         0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e,  0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c,
+#ifdef SP_MAIN
+        0,0,0,31,0,0,0, 1,2,2,4,8,8,16
+    };
+    if (c==' ') return 0;
+    unsigned idx=c=='-' ? 10u : c=='/' ? 11u : (unsigned)(c-'0');
+    return idx<12 && r<7 ? glyphs[idx*7+r] : 0;
+#else
         0x0e,0x11,0x11,0x1f,0x11,0x11,0x11,  0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e,
         0x0e,0x11,0x10,0x10,0x10,0x11,0x0e,  0x1c,0x12,0x11,0x11,0x11,0x12,0x1c,
         0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f,  0x1f,0x10,0x10,0x1e,0x10,0x10,0x10,
@@ -459,6 +502,7 @@ static inline uint8_t sp_font_row(char c, uint32_t r) {
     else if (c == '.') idx = 36;
     else if (c == '/') idx = 37;
     return idx >= 0 ? glyphs[(uint32_t)idx * 7u + r] : 0u;
+#endif
 }
 
 static __attribute__((unused)) void sp_render_hud(uint32_t *rgba, const char *text, uint32_t in_focus) {

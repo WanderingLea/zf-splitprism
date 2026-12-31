@@ -26,8 +26,13 @@
 #define ZF_SP_RETICLE_BYTES    (ZF_SP_RETICLE_STRIDE * ZF_SP_RETICLE_H) /* 102,400 B */
 
 /* LiveView NV12 crop copied by EL1 around active focus point */
+#ifdef SP_MAIN
+#define ZF_SP_LV_CROP_W 224u
+#define ZF_SP_LV_CROP_H 224u
+#else
 #define ZF_SP_LV_CROP_W        160u
 #define ZF_SP_LV_CROP_H        128u
+#endif
 #define ZF_SP_LV_Y_BYTES       (ZF_SP_LV_CROP_W * ZF_SP_LV_CROP_H)      /* 20,480 B */
 #define ZF_SP_LV_UV_BYTES      (ZF_SP_LV_CROP_W * (ZF_SP_LV_CROP_H / 2u)) /* 10,240 B */
 #define ZF_SP_LV_TOTAL_BYTES   (ZF_SP_LV_Y_BYTES + ZF_SP_LV_UV_BYTES)   /* 30,720 B */
@@ -43,7 +48,11 @@
 #define ZF_SP_SHM_LV_OFF       512u
 #define ZF_SP_SHM_RETICLE_OFF  (ZF_SP_SHM_LV_OFF + ZF_SP_LV_TOTAL_BYTES)       /* 31,232 */
 #define ZF_SP_SHM_HUD_OFF      (ZF_SP_SHM_RETICLE_OFF + ZF_SP_RETICLE_BYTES)   /* 133,632 */
+#ifdef SP_MAIN
+#define ZF_SP_SHM_TOTAL_BYTES 204800u
+#else
 #define ZF_SP_SHM_TOTAL_BYTES  159744u
+#endif
 
 /* Menu modes */
 enum {
@@ -52,7 +61,11 @@ enum {
     ZF_SP_MODE_MF_SPLIT = 2u,       /* Classic K2 split-prism + microprism */
     ZF_SP_MODE_MF_LOUPE_DBG = 3u,   /* MF Loupe + Debug HUD */
     ZF_SP_MODE_MF_SPLIT_DBG = 4u,   /* MF Split + Debug HUD */
+#ifdef SP_MAIN
+    ZF_SP_MODE_BUBBLE = 5u, ZF_SP_MODE_COUNT = 6u
+#else
     ZF_SP_MODE_COUNT = 5u
+#endif
 };
 
 /* Loupe center magnification options */
@@ -155,7 +168,7 @@ _Static_assert(ZF_SP_HISTORY_OFF%8u==0 && ZF_SP_HISTORY_OFF+3u*sizeof(SpHistory)
 
 /* No pixels or pointers on disk. One private worker, one request in
  * flight. The controller copies the batch before reusing any slot. */
-#define SP_TRACE_BATCH 6u
+#define SP_TRACE_BATCH 5u
 #define SP_TRACE_OFF (ZF_SP_SHM_TOTAL_BYTES-1024u)
 typedef struct {
     uint32_t scene, state, focus, rf, decision, boxes, grid, xy, sample, binding;

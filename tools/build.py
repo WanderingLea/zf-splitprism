@@ -1,13 +1,13 @@
-"""Build script for zf-splitprism.wlm v7.17 (Nikon Zf C 3.01, Fenestra ABI 1).
+"""Build script for zf-splitprism.wlm L06 (Nikon Zf C 3.01, Fenestra ABI 1).
 
 1. Compiles src/stub_render.c into a flat, zero-relocation position-independent AArch64 binary
-   via WSL clang + ld.lld, verifies entry at offset 0 and size <= 24 KiB, extracts symbol offsets
-   for zf_sp_rect_hook and zf_sp_hook_shm_slot, and generates src/zf_splitprism_stub.h.
+   via WSL clang + ld.lld, verifies entry at offset 0 and size <= 24 KiB, and generates src/zf_splitprism_stub.h.
 2. Compiles src/module.c + Fenestra/src/memory.c into an AArch64 freestanding PIE ELF.
 3. Packs the ELF into build/zf-splitprism.wlm with the exact zf-c301 Fenestra identity hash
    observed in the flashed zf-mods v0.5.5 EG, and runs Fenestra's validate_package preflight.
 """
 import hashlib
+import shutil
 import json
 import struct
 import subprocess
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FENESTRA = ROOT / "deps" / "Fenestra"
-BUILD = ROOT / "build"
+BUILD = ROOT / "build" / "l06"
 SRC = ROOT / "src"
 
 # Exact FX_TARGET_MODULE_IDENTITY extracted from flashed zf-mods v0.5.5 EG (offset 0x84570)
@@ -104,13 +104,7 @@ def build_stub() -> bytes:
     if entry != 0:
         raise RuntimeError(f"Stub entry expected at 0x0, got 0x{entry:x}")
     syms = extract_elf_symbols(elf)
-    if "zf_sp_rect_hook" not in syms or "zf_sp_hook_shm_slot" not in syms:
-        raise RuntimeError(f"Missing hook symbols in stub.elf: {list(syms.keys())[:20]}")
-    hook_off = syms["zf_sp_rect_hook"]
-    shm_slot_off = syms["zf_sp_hook_shm_slot"]
-    if (hook_off & 3) != 0 or (shm_slot_off & 7) != 0:
-        raise RuntimeError(f"Misaligned hook symbols: hook=0x{hook_off:x}, slot=0x{shm_slot_off:x}")
-
+    hook_off = shm_slot_off = 0  # L06 does not install a drawing hook.
     shoff = struct.unpack_from("<Q", elf, 40)[0]
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 58)
     str_off = struct.unpack_from("<Q", elf, shoff + shstrndx * shentsize + 24)[0]
@@ -204,5 +198,20 @@ def build_module() -> Path:
 
 
 if __name__ == "__main__":
+    variants = {"--main":"SP_MAIN 1", "--route-probe":"SP_ROUTE_PROBE 1", "--baseline":"SP_LAB 1",
+                "--fast":"SP_LAB 2", "--detail":"SP_LAB 3", "--bubble":"SP_LAB 4"}
+    if len(sys.argv)==2 and sys.argv[1] in variants:
+        BUILD = BUILD / sys.argv[1][2:]
+        stage = BUILD / "src"
+        stage.mkdir(parents=True, exist_ok=True)
+        for path in SRC.iterdir():
+            if path.suffix in (".c", ".h") and path.name != "zf_splitprism_stub.h":
+                shutil.copyfile(path, stage / path.name)
+        SRC = stage
+        for name in ("stub_render.c", "module.c"):
+            path = SRC / name
+            path.write_bytes(f"#define {variants[sys.argv[1]]}\n".encode() + path.read_bytes())
+    elif sys.argv[1:]:
+        raise SystemExit("usage: build.py [--main|--route-probe|--baseline|--fast|--detail|--bubble]")
     build_stub()
     build_module()

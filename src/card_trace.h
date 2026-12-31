@@ -22,6 +22,14 @@ static struct {
     uint32_t state, seq, count, id, collisions, ending, error, busy, frames_pending;
 } trace;
 
+/* Q46. Kind 14 carries the Q46 SpFrame. Only successful service
+ * replies use this kind. result carries flags and two saturated 12-bit
+ * durations. skipped carries log transport time instead of repeat count. */
+static uint32_t transport_start, transport_flags, queue_ms, poll_ms, log_ms;
+static void transport_reset(void) {
+    transport_flags=queue_ms=poll_ms=log_ms=0u;
+}
+static uint32_t sat12(uint32_t v) { return v>4095u ? 4095u : v; }
 static void trace_name(char *out) {
     copy_str(out,13u,"sp000000.log");
     for (uint32_t i=0;i<6u;++i) out[2u+i]="0123456789abcdef"[(trace.id>>(20u-4u*i))&15u];
@@ -34,7 +42,17 @@ static void trace_record(uint64_t now,uint32_t kind,uint32_t result,uint32_t val
         .result=result,.value=value,.extra=extra,
         .config=mode|(loupe_zoom<<4)|(sensitivity<<8)|(display<<12)|(peak<<16)|
                 (position<<20)|(guard<<24)|(half_hide<<25)|(prefs.state<<28)};
-    if (kind==REC_TICK) trace.frames_pending=1u;
+    if (kind==REC_START) transport_reset();
+    if (kind==REC_TICK) {
+        trace.frames_pending=1u;
+        if (!result) {
+            r->result=transport_flags | ((ui_caps&FX_UI_CAP_QUEUE)?1u:0u) |
+                (sat12(queue_ms)<<8) | (sat12(poll_ms)<<20);
+            r->skipped=log_ms;
+            r->kind=14u;
+        }
+    }
+    if (kind==REC_TICK || kind==REC_ERROR) transport_reset();
 }
 static uint32_t trace_crc(const SpRecord *r) {
     const uint8_t *b=(const uint8_t *)r;
@@ -66,14 +84,19 @@ static void trace_prepare(void) {
     uint32_t kept=0u;
     for (uint32_t i=0;i<trace.count;++i) {
         SpRecord r=trace.batch[i];
-        if (r.kind==REC_TICK) r.frame=trace.frames[i];
+        if (r.kind==REC_TICK || r.kind==14u) r.frame=trace.frames[i];
+#ifdef SP_LAB
+        if (r.kind==REC_TICK) r.kind=9u;
+#elif defined(SP_ROUTE_PROBE)
+        if (r.kind==REC_TICK) r.kind=8u; /* every independent route sample */
+#endif
         if (trace_repeat(&r)) { ++trace.skipped;continue; }
         r.sequence=++trace.seq;
-        r.skipped=trace.skipped;
+        if (r.kind!=14u) r.skipped=trace.skipped;
         trace.skipped=0u;
         if (r.sequence==SP_LOG_LIMIT && r.kind!=REC_END) {
             r.kind=REC_END;r.value=trace.ending=2u;
-            r.frame=(SpFrame){0};r.result=r.extra=0u;
+            r.frame=(SpFrame){0};r.result=r.extra=r.skipped=0u;
         }
         r.crc=trace_crc(&r);
         if (r.kind==REC_START) trace.header_crc=r.crc;
@@ -89,7 +112,7 @@ static void trace_finish(uint64_t now,uint32_t reason) {
     trace.ending=reason;
     if (trace.count<SP_TRACE_BATCH) trace_record(now,REC_END,0u,reason,0u);
 }
-static void trace_start(uint64_t now) {
+static inline void trace_start(uint64_t now) {
     if (trace.state!=LOG_OFF || trace.handle) return;
     trace.files=prefs.files;
     trace.last.kind=trace.offset=trace.skipped=0u;

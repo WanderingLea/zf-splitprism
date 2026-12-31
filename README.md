@@ -7,6 +7,11 @@
 
 ![MF PiP enlarges the maple leaf while preserving the full composition. A green rim indicates focus confirmation.](docs/images/l06/pip.jpg)
 
+## Known issues in L06
+
+- **65:24 (36 × 13) disables every magnifier preset.** With the extra image areas provided by zf-mods, selecting this crop makes the entire magnified area disappear, even when a preset is selected. This was observed on camera and remains unresolved. Other extra crops have not been confirmed.
+- Fine detail still falls short of Nikon’s native zoom. The camera’s focus box may overlap the magnifier. Split and Microprism remain experimental.
+
 ## Choose a version
 
 - **Already running compatible 3D LUT and Fenestra loaders?** Try the [L06 pair](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0-beta.1/L06-SD.zip). We tested a Nikon Z f C 3.01 with a custom 03.01.02 build of [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5), Fenestra card modules and the 3D LUT ABI v3 loader. The camera version string alone cannot confirm compatibility.

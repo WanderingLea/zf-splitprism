@@ -37,7 +37,12 @@ static inline uint32_t sp_center_y(uint32_t q, uint32_t center) {
 /* Include interpolation neighbors and peak detection, align to UV pairs. */
 static inline void sp_loupe_rows(uint32_t cy, uint32_t step_q8,
                                  uint32_t height, uint32_t *first, uint32_t *end) {
-    uint32_t margin = (44u * step_q8 + 255u) / 256u + 3u;
+#if SP_LAB == 4
+    const uint32_t radius=78u;
+#else
+    const uint32_t radius=44u;
+#endif
+    uint32_t margin = (radius * step_q8 + 255u) / 256u + 3u;
     *first = cy > margin ? (cy - margin) & ~1u : 0u;
     uint32_t limit = (cy + margin + 2u) & ~1u;
     *end = limit > height ? height : limit;
