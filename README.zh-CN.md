@@ -1,9 +1,11 @@
 # Zf Split Prism · 尼康 Z f 手动对焦辅助
 
-[English](README.md) · [下载 v8.0.0 · L06](https://github.com/WanderingLea/zf-splitprism/releases/tag/v8.0.0) · [v7.17 独立版](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [自行构建](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0/BUILD.md)
+[English](README.md) · [下载 v8.0.0 · L06](https://github.com/WanderingLea/zf-splitprism/releases/tag/v8.0.0) · [v7.17 独立版](https://github.com/WanderingLea/zf-splitprism/releases/tag/v7.17) · [安装步骤](#怎么安装) · [自行构建](https://github.com/WanderingLea/zf-splitprism/blob/v8.0.0/BUILD.md)
 
 > [!WARNING]
 > **v8.0.0 · L06 正式版。** 在我们实测的 Z f 上，放大区落后外围取景、快速移动时闪回的问题已经解决。**放大画质仍未解决**，精确判断细节时请使用尼康原厂放大。只在一台机身上验证过，尚不能保证其他环境同样稳定。
+
+**第一次安装？** 请先确认相机已经装好 [3D LUT](${load("up")}) 和 Fenestra，再看[文件怎么放、相机怎么设](#怎么安装)。
 
 ## 六种预设
 
@@ -47,35 +49,75 @@
 - **65:24（36 × 13）下所有放大预设都会失效。** 在 zf-mods 提供的「更多图像区域」中选择这个比例后，即使已选中预设，局部放大区也会完全消失。此现象已经实机观察到，本版尚未修复。其他扩展比例是否受影响仍待确认。
 - 放大画质仍低于原厂放大，原厂对焦框可能覆盖放大区。裂像和微棱仍属实验功能。
 
-## 先确认你适合哪个版本
+## 怎么安装
 
-- **已经具备兼容的 3D LUT 和 Fenestra 环境**，可试用 [L06 双文件包](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0/L06-SD.zip)。本次实测环境为 Nikon Z f C 3.01、定制 03.01.02 / [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5)、Fenestra 卡载模块及 3D LUT ABI v3 加载器。仅看机身版本号无法确认兼容。
-- **只有兼容的 Fenestra 环境**，想继续用单文件方案，请看 [v7.17 安装说明及已知问题](https://github.com/WanderingLea/zf-splitprism/blob/57c6cd73b03ac1b61e21ccc382781fa0af34e0be/README.zh-CN.md)。该版仍有放大滞后、闪烁和遮挡原厂提示的可能。
-- **原厂系统或不清楚底包版本**，请先停在这里。复制两个文件不能安装底包。本项目不提供机身固件、刷写工具或商业 LUT。请先查阅 [3D LUT 上游说明](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 和自己的环境记录。
+**v8.0.0 要靠 [尼康 Z f 机内 3D LUT 项目](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 才能工作。** 以前装一个 `.wlm` 就能用，这一版需要两个文件。一个管菜单、倍率和对焦点，另一个在 3D LUT 处理取景画面时把局部放大画进去。这样，放大区和外围画面就能一起更新。
 
-## 为什么能跟上取景画面
+### 第一步，先看看相机里有没有这两个菜单
 
-v7.17 取出局部画面，单独绘制并提交到界面图层。快速移动时，外围画面可能已经前进，放大区还显示着上一帧。
+- **MENU → 照片拍摄菜单 → 3D LUT**。如果你平时就能从卡里选一款 LUT，取景时也能看到颜色变化，说明这部分已经在工作。
+- **MENU → 设定菜单（扳手图标）→ Fenestra**。这里用来启用卡上的 `.wlm` 模块。
 
-L06 基于 [nikon-zf-3dlut V8.7.4](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 做了配套修改。Fenestra 端的 `zf-splitprism.wlm` 读取手动对焦状态、对焦点和合焦提示，把位置、倍率及预设传给 `ZFLUT.BIN`。后者直接在已调色、尚未送显的取景帧上放大局部并绘制峰值，外围和放大区一起送显。原厂对焦点仍可能显示在放大区上方。
+**还没装过 3D LUT？** 先看 [3D LUT 项目说明](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4) 和 [存储卡与机身操作指南](https://github.com/qwer20000803-hash/nikon-zf-3dlut/blob/b6789cb7e1f23adb78de9d58b04942669bc81cd4/zf-photo-lut/docs/USER_GUIDE_AND_TROUBLESHOOTING.md)。相机里需要事先装好能从卡上读取 `ZFLUT.BIN` 的程序（ABI v3 加载器）。我们提供的压缩包只有卡上的文件，不能给原厂相机装上这个程序。上游公开的是源码，编译出一个 BIN 也不等于装好了加载器。
 
-这解决了实测中两块画面的相对延迟。放大的素材仍是取景画面，增加倍率不会带来原厂高清放大的细节。下方示例展示样式，无法用静态图片衡量延迟。
+本次用的是 Nikon Z f C 3.01、定制 03.01.02（基于 [zf-mods v0.5.5](https://github.com/QHXWL/zf-mods/tree/v0.5.5)），同时支持 3D LUT ABI v3 和 Fenestra。只看机身显示的「3.01」不能确定能不能用。**如果只有 Fenestra，又不打算装 3D LUT，可以继续用 [v7.17 单文件版](https://github.com/WanderingLea/zf-splitprism/blob/57c6cd73b03ac1b61e21ccc382781fa0af34e0be/README.zh-CN.md)。**
 
-## 在已有兼容环境中安装
+### 第二步，在电脑上把文件放进卡里
 
-1. 下载 [L06-SD.zip](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0/L06-SD.zip) 和 [SHA256SUMS](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0/SHA256SUMS)，核对压缩包。等卡灯熄灭、机身完全关机后取卡。先把旧版两个文件、配置和重要照片备份到电脑。
-2. 解压到卡根目录，目录结构如下。两个文件必须来自同一包。配套 BIN 会替换原来的 3D LUT 插件，普通上游 BIN 缺少 L06 控制接口。保留 `LUT/ZFLUT.CFG`、自己的 LUT 和照片，移走重复的旧 WLM。
+1. 下载 **[L06-SD.zip](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0/L06-SD.zip)**，在电脑上解压。里面有 `LUT` 和 `FENESTRA` 两个文件夹。正常安装只需这一个压缩包，页面上的其他 ZIP 是源码。[SHA256SUMS](https://github.com/WanderingLea/zf-splitprism/releases/download/v8.0.0/SHA256SUMS) 可用来校验下载。
+2. 等存储卡指示灯熄灭，关闭相机，等机身完全关机后取卡。把卡插入电脑，打开能看到 `DCIM` 的那一层，这就是卡的根目录。
+3. 先把卡上已有的 `LUT` 和 `FENESTRA` 文件夹复制到电脑备份，重要照片也请另存一份。卡上缺哪个文件夹，就在与 `DCIM` 同一层新建哪个。
+4. **打开解压出来的文件夹，按下表逐个复制文件。** 遇到同名文件，确认已备份再替换。不要用整个新文件夹覆盖旧文件夹。
+
+| 从哪里拿 | 放到存储卡哪里 | 做什么用 |
+| --- | --- | --- |
+| 解压后的 `LUT/ZFLUT.BIN` | `LUT/ZFLUT.BIN` | 替换原来的 3D LUT 插件，保留调色功能并加入局部放大 |
+| 解压后的 `FENESTRA/zf-splitprism.wlm` | `FENESTRA/zf-splitprism.wlm` | 在相机里选择预设、倍率和位置 |
+| 你自己用的调色文件，例如 `Film.cube` | `LUT/Film.cube` | 已有能用的 LUT 就保留原文件，压缩包不附送调色文件 |
+
+两个程序文件要用同一包里的版本。**如果只换 WLM，保留原版 3D LUT 的 BIN，放大区就不会出现。** 不要把旧 WLM 改名后留在卡里。双卡用户也请检查另一张卡，避免相机先读到旧版 BIN。
+
+复制完应该是这样。以电脑上显示为 G 盘的卡为例：
 
 ```text
-LUT/ZFLUT.BIN
-FENESTRA/zf-splitprism.wlm
+G:/
+├── DCIM/                       原来的照片，不动
+├── LUT/
+│   ├── ZFLUT.BIN               刚替换的插件
+│   ├── Film.cube               你自己的调色文件，名字可以不同
+│   └── ZFLUT.CFG               已有就保留，没有也不用自己建
+└── FENESTRA/
+    └── zf-splitprism.wlm       刚复制的对焦辅助模块
 ```
 
-3. 开机，在 3D LUT 菜单选择自己的有效 `.cube`，强度大于零，实时取景选择 **Mode 1**。此模式也会给成片调色。请遵守[上游拍摄提示](https://github.com/qwer20000803-hash/nikon-zf-3dlut/tree/b6789cb7e1f23adb78de9d58b04942669bc81cd4)，避免连续快速按快门。
-4. 在 Fenestra / WonderLantern 启用模块，进入 **L06 MF PiP → Screen mode**。新安装默认 Off，升级自 L05 会沿用原设置。使用彩色照片模式、MF，先试 **MF PiP · 2× · Follow**。若没有放大区，检查双文件版本、Mode 1、强度和 MF，并退出原厂放大。
-5. 选择 Follow 后，触摸或使用方向键移动机身对焦点，放大区随之移动。也可选 Fixed center。前四种预设支持 1.5×、2×、3×、4× 和局部峰值。绿色边框表示机身报告合焦。
+如果文件在 `G:/L06-SD/LUT/` 或 `G:/LUT/LUT/`，就多套了一层。把文件移到上图的位置，再安全弹出存储卡。
 
-**停用和回退**　选择 Off 只关闭辅助显示。要完整回退，禁用模块，关机后恢复备份的两个文件，原先没有的组件则移出卡。若黑屏、冻结或重启，停止测试，等完全关机后处理卡，不必为导出日志反复复现。非官方软件可能造成死机、数据丢失或相机故障。
+### 第三步，先把 3D LUT 打开
+
+1. 插卡开机，切到彩色照片拍摄。打开 **MENU → 照片拍摄菜单 → 3D LUT**。
+2. 选中自己的 LUT，按 **OK**。如果列表里没有它，先选「重新扫描」，再检查文件是否直接放在 `LUT` 里。初次尝试建议用文件名简短的 17³ 或 33³ `.cube`。
+3. 把 **LUT 强度** 调到大于 0，例如 20%。选中「模式」这一行，按 **OK** 循环切换，直到显示 **实时3D+真3D**（英文为 **3D-LV + 3D Still**，也就是 Mode 1）。
+4. 退出菜单看取景画面，确认调色已经生效。注意，这个模式也会给拍出的照片调色。建议先单张试拍，等卡灯熄灭再拍下一张，避免连续快速按快门。
+
+### 第四步，打开放大框
+
+1. 进入 **MENU → 设定菜单 → Fenestra**，在模块列表里启用 `zf-splitprism`。
+2. 打开 **L06 MF PiP → Screen mode**，选择 **MF PiP**。第一次安装时默认是 Off，只启用模块还看不到放大框。建议先选 **2×** 和 **Follow**。
+3. 把相机对焦模式切到 **MF（手动对焦）**，退出菜单，回到普通取景。应该能看到一个矩形放大框。按方向键移动对焦点，放大框应该跟着走。想固定在中间就选 **Fixed center**。
+
+能看到放大框后，再换成喜欢的样式。前四种预设可以选择 1.5×、2×、3×、4× 和局部峰值。绿框表示机身报告合焦。
+
+### 如果没看到放大框
+
+| 现象 | 先检查这里 |
+| --- | --- |
+| 3D LUT 能调色，但没有放大框 | 确认换过包里的 BIN，模式是「实时3D+真3D」，强度不为零，Screen mode 没选 Off |
+| Fenestra 里找不到模块 | 检查 `FENESTRA/zf-splitprism.wlm` 是否多套了一层目录，卡上是否有旧副本 |
+| 切换拍摄设置后放大框消失 | 回到彩色照片、MF，退出机身原厂放大，先用常规 FX 画幅。zf-mods 的 65:24（36 × 13）会让所有预设消失 |
+
+**想换回原来的 3D LUT？** 临时隐藏放大框只需把 Screen mode 设为 Off。要恢复原来的插件，先在 Fenestra 停用模块，再关机取卡，把电脑备份里的 `ZFLUT.BIN` 和旧 `.wlm` 放回原处。原来没有旧 WLM 的话，把新 WLM 移出卡即可。保留照片、调色文件和配置。
+
+这是非官方相机软件，存在死机、数据丢失或机身故障风险。如果黑屏或反复重启，停止测试，等完全关机后再取卡恢复备份，不必反复开机导出日志。
 
 ## 日志与源码
 
