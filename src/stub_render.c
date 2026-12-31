@@ -1,5 +1,5 @@
 #define SP_MAIN 1
-/* Zf C 3.01 L06 controller. No drawing or display hook. */
+/* Zf C 3.01 L07 controller. No drawing or display hook. */
 #include <stdint.h>
 #include "zf_splitprism_shared.h"
 static inline int sp_iabs(int n){return n<0?-n:n;}
@@ -110,7 +110,7 @@ static __attribute__((noinline)) uint64_t query_view(const uint32_t *ft, uint32_
 
 #include "liveview_gate.h"
 
-/* Poll the stock focus coordinates. L06 installs no rectangle hook. */
+/* Poll the stock focus coordinates. L07 installs no rectangle hook. */
 static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, ZfSplitCtrl *c, uint32_t dev) {
     int have_snap = 0, polling = 0;
     int16_t orig_x = 0, orig_y = 0, can_w = 0, can_h = 0;
@@ -179,23 +179,23 @@ static __attribute__((noinline)) void update_latched_focus(const uint32_t *ft, Z
 }
 
 
-// Only the paired L06 plugin owns this port. No fallback to other versions.
-static uint64_t *l06_port(void) {
+// Only the paired L07 plugin owns this port. No fallback to other versions.
+static uint64_t *l07_port(void) {
     const uint64_t addr=UINT64_C(0x0a02816400);
     const uint32_t *s=(const uint32_t *)(uintptr_t)addr;
     if(!safe_can_read_dram(addr,72) || __atomic_load_n(s+3,__ATOMIC_ACQUIRE)!=1u ||
        s[0]!=0x5a465354u || s[1]!=3 || s[5] || s[6]!=874 ||
        s[7]!=213440 || s[8]!=196608 || s[9]!=310656 ||
-       s[11]!=0x8eb8ffc8u || s[12]!=s[11])return 0;
+       s[11]!=0x098217a3u || s[12]!=s[11])return 0;
     uint64_t base=(uint64_t)s[16]|((uint64_t)s[17]<<32);
     if((base&4095u) || base<ZF_SP_DRAM_MIN || base>ZF_SP_DRAM_MAX-524096u)return 0;
     uint64_t va=base+213440-16;
     if(!safe_can_read_dram(va,16))return 0;
     uint64_t *port=(uint64_t *)(uintptr_t)va;
-    return port[0]==UINT64_C(0x364c5443465a3036) ? port+1 : 0;
+    return port[0]==UINT64_C(0x374c5443465a3037) ? port+1 : 0;
 }
 
-static uint32_t l06_control(const uint32_t *ft,ZfSplitCtrl *c,uint32_t now) {
+static uint32_t l07_control(const uint32_t *ft,ZfSplitCtrl *c,uint32_t now) {
     uint32_t view,state,layout;
     uint32_t dev=query_active_dev(ft);
     uint32_t cmd=(1u<<31)|((dev==4u)<<28)|((c->cfg_position==1u)<<29);
@@ -257,11 +257,11 @@ __attribute__((section(".text.entry"),used))
 uint64_t zf_splitprism_stub_entry(uint64_t op,uint64_t shm_va,uint64_t time_ms,uint64_t slot) {
     (void)slot;
     if((shm_va&7u)||!safe_can_read_dram(shm_va,4096u))return 0xffu;
-    uint64_t *out=l06_port();
+    uint64_t *out=l07_port();
     if(!out)return 0x21u;
     ZfSplitCtrl *c=(ZfSplitCtrl *)(uintptr_t)shm_va;
     const uint32_t *ft=g_fn_tab; __asm__("" : "+r"(ft));
-    uint32_t cmd=op==ZF_SP_OP_TICK ? l06_control(ft,c,(uint32_t)time_ms):0;
+    uint32_t cmd=op==ZF_SP_OP_TICK ? l07_control(ft,c,(uint32_t)time_ms):0;
     if(!((cmd>>20)&7u))c->active_dev=0;
     uint64_t ticks;
     __asm__ volatile("mrs %0,cntvct_el0" : "=r"(ticks));

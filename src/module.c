@@ -1,5 +1,5 @@
 #define SP_MAIN 1
-/* zf-splitprism.wlm L06 -- control only. Rendering belongs to the paired LUT plugin.
+/* zf-splitprism.wlm L07 -- control only. Rendering belongs to the paired LUT plugin.
  * Target: Nikon Zf (C 3.01, Fenestra ABI 1).
  */
 #include "fenestra_sdk.h"
@@ -117,7 +117,7 @@ static uint64_t pa_cave;
 static uint64_t cave_tbl_handle, stub_fn_handle;
 static uint64_t shm_handle, shm_va;
 
-static uint32_t mode = 0u; /* L06 first launch: explicit opt-in */
+static uint32_t mode = 0u; /* L07 first launch: explicit opt-in */
 static uint32_t loupe_zoom = ZF_SP_ZOOM_2_0X;
 static uint32_t sensitivity = ZF_SP_SENS_NORMAL;
 static uint32_t cfg_dirty = 1u;
@@ -351,9 +351,9 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         c.id = UI_PAGE_ID;
         c.kind = FX_UI_PAGE;
         if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
-        copy_str(c.label, sizeof(c.label), "L06 MF PiP");
+        copy_str(c.label, sizeof(c.label), "L07 MF PiP");
 #ifdef SP_MAIN
-        copy_str(c.text, sizeof(c.text), "L06 | requires ZFLUT L06 Mode 1");
+        copy_str(c.text, sizeof(c.text), "L07 | ZFLUT L07 | LUT optional");
 #else
         copy_str(c.text, sizeof(c.text), "Nikon K2 optical loupe and split v7.17");
 #endif
@@ -375,7 +375,7 @@ static __attribute__((noinline)) FxResult submit_ui(const FxServiceModule *api, 
         copy_str(c.options[6],sizeof(c.options[6]),"Microprism EXP - not advised");
     } else if (st==ST_SYNC_STATUS) {
         c.id=UI_SD_LOG; c.parent=UI_PAGE_ID; c.kind=FX_UI_ACTION;
-        copy_str(c.label,FX_UI_TEXT,"L06 logs in LUT menu");
+        copy_str(c.label,FX_UI_TEXT,"L07 logs in LUT menu");
         c.flags &= ~(uint32_t)FX_UI_ENABLED;
     } else if (st==ST_UI_LOG) {
         c.id=UI_SD_LOG;

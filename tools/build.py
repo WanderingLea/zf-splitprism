@@ -1,4 +1,4 @@
-"""Build script for zf-splitprism.wlm L06 (Nikon Zf C 3.01, Fenestra ABI 1).
+"""Build script for zf-splitprism.wlm L07 (Nikon Zf C 3.01, Fenestra ABI 1).
 
 1. Compiles src/stub_render.c into a flat, zero-relocation position-independent AArch64 binary
    via WSL clang + ld.lld, verifies entry at offset 0 and size <= 24 KiB, and generates src/zf_splitprism_stub.h.
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FENESTRA = ROOT / "deps" / "Fenestra"
-BUILD = ROOT / "build" / "l06"
+BUILD = ROOT / "build" / "l07"
 SRC = ROOT / "src"
 
 # Exact FX_TARGET_MODULE_IDENTITY extracted from flashed zf-mods v0.5.5 EG (offset 0x84570)
@@ -104,7 +104,7 @@ def build_stub() -> bytes:
     if entry != 0:
         raise RuntimeError(f"Stub entry expected at 0x0, got 0x{entry:x}")
     syms = extract_elf_symbols(elf)
-    hook_off = shm_slot_off = 0  # L06 does not install a drawing hook.
+    hook_off = shm_slot_off = 0  # L07 does not install a drawing hook.
     shoff = struct.unpack_from("<Q", elf, 40)[0]
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 58)
     str_off = struct.unpack_from("<Q", elf, shoff + shstrndx * shentsize + 24)[0]
